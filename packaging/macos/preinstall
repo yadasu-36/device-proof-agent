@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+
+target_volume="${3:-/}"
+install_dir="${target_volume%/}/Library/Application Support/Device Proof Agent"
+daemon_plist="${target_volume%/}/Library/LaunchDaemons/org.deviceproof.agent.plist"
+for item in "$install_dir" "$install_dir/bin" "$install_dir/previous" "$install_dir/config.json" "$install_dir/bin/device-proof-agent" "$daemon_plist"; do
+    if [[ -L "$item" || ( -e "$item" && ! -O "$item" ) ]]; then
+        echo "Invalid installation path or owner." >&2
+        exit 1
+    fi
+done
+if [[ -d "$install_dir/previous" ]]; then
+    rm -f "$install_dir/previous/device-proof-agent" "$install_dir/previous/daemon.plist" "$install_dir/previous/config.json" "$install_dir/previous/active"
+fi
+if [[ -f "$install_dir/bin/device-proof-agent" ]]; then
+    mkdir -p -m 700 "$install_dir/previous"
+    cp -p "$install_dir/bin/device-proof-agent" "$install_dir/previous/device-proof-agent"
+    if [[ -f "$daemon_plist" ]]; then
+        cp -p "$daemon_plist" "$install_dir/previous/daemon.plist"
+    fi
+    if [[ -f "$install_dir/config.json" ]]; then
+        cp -p "$install_dir/config.json" "$install_dir/previous/config.json"
+    fi
+    if [[ "$target_volume" == / ]] && /bin/launchctl print system/org.deviceproof.agent >/dev/null 2>&1; then
+        touch "$install_dir/previous/active"
+    fi
+fi

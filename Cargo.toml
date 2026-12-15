@@ -1,0 +1,51 @@
+[package]
+name = "device-proof-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Local HTTPS device proof service for Windows and macOS"
+
+[dependencies]
+axum = "0.8"
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+hpke = { version = "0.13", default-features = false, features = ["alloc", "p256"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rand_core = { version = "0.9", features = ["os_rng"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "zeroize"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tempfile = "3"
+time = "0.3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+url = "2"
+x509-cert = { version = "0.2", default-features = false }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+    "Win32_Security_Cryptography", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation",
+    "Win32_System_TpmBaseServices", "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+debug = 0
+panic = "abort"

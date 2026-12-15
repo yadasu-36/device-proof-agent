@@ -1,0 +1,62 @@
+#!/bin/bash
+set -euo pipefail
+
+target_volume="${3:-/}"
+install_dir="${target_volume%/}/Library/Application Support/Device Proof Agent"
+daemon_plist="${target_volume%/}/Library/LaunchDaemons/org.deviceproof.agent.plist"
+service=system/org.deviceproof.agent
+previous="$install_dir/previous"
+binary="$install_dir/bin/device-proof-agent"
+if [[ ! -f "$install_dir/config.json" ]] || cmp -s "$install_dir/config.json" "$install_dir/config.empty.json"; then
+    cp "$install_dir/config.defaults.json" "$install_dir/config.json"
+fi
+chown root:wheel "$install_dir" "$install_dir/bin" "$install_dir/config.json" "$install_dir/config.defaults.json" "$daemon_plist"
+chmod 755 "$install_dir" "$install_dir/bin"
+chmod 644 "$install_dir/config.json" "$install_dir/config.defaults.json" "$daemon_plist"
+if [[ "$target_volume" != / ]]; then
+    exit 0
+fi
+restore_previous() {
+    if /bin/launchctl print "$service" >/dev/null 2>&1; then
+        /bin/launchctl bootout "$service"
+    fi
+    if [[ -f "$previous/device-proof-agent" ]]; then
+        cp -p "$previous/device-proof-agent" "$binary"
+        if [[ -f "$previous/daemon.plist" ]]; then
+            cp -p "$previous/daemon.plist" "$daemon_plist"
+        fi
+        if [[ -f "$previous/config.json" ]]; then
+            cp -p "$previous/config.json" "$install_dir/config.json"
+        fi
+    fi
+    if [[ -f "$previous/active" ]]; then
+        /bin/launchctl enable "$service"
+        /bin/launchctl bootstrap system "$daemon_plist"
+    else
+        /bin/launchctl disable "$service"
+    fi
+    exit 1
+}
+"$binary" --init-tls "$install_dir/loopback.cer" || restore_previous
+chmod 644 "$install_dir/loopback.cer"
+if ! "$binary" --config "$install_dir/config.json" --check-config; then
+    if [[ -f "$previous/active" ]]; then
+        restore_previous
+    fi
+    echo "Configure the HTTPS origin, independent challenge and encryption public keys, and browser trust for loopback.cer before use."
+    exit 0
+fi
+mkdir -p /Library/Logs/DeviceProofAgent
+chmod 755 /Library/Logs/DeviceProofAgent
+if /bin/launchctl print "$service" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$service"
+fi
+/bin/launchctl enable "$service" || restore_previous
+/bin/launchctl bootstrap system "$daemon_plist" || restore_previous
+for attempt in {1..10}; do
+    if /bin/launchctl print "$service" | /usr/bin/grep -q 'state = running' && /usr/bin/nc -z 127.0.0.1 47321; then
+        exit 0
+    fi
+    sleep 1
+done
+restore_previous
