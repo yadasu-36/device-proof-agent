@@ -1,0 +1,132 @@
+name: Release Device Proof Agent
+
+on:
+  push:
+    branches: [release]
+    paths:
+      - Cargo.toml
+      - .github/workflows/release.yml
+
+concurrency:
+  group: device-proof-agent-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    if: github.repository == 'yadasu-36/device-proof-agent'
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Identify the release and protect existing signed installers
+        id: version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            git merge-base --is-ancestor "$tag" HEAD
+            if ! git diff --quiet "$tag" HEAD -- Cargo.toml Cargo.lock build.rs .cargo packaging src LICENSE; then
+              echo "::error::Build inputs differ from $tag. Bump the version before publishing."
+              exit 1
+            fi
+            echo "existing=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test the release branch
+        run: cargo test --locked
+
+      - name: Build macOS universal and Windows x64 installers
+        if: steps.version.outputs.existing != 'true'
+        run: |
+          rustup target add x86_64-apple-darwin x86_64-pc-windows-gnu
+          brew install mingw-w64 nsis osslsigncode openssl@3
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          curl -fsSL --retry 3 -o rcodesign.tgz \
+            https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/apple-codesign-0.29.0-aarch64-apple-darwin.tar.gz
+          echo 'd1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a  rcodesign.tgz' | shasum -a 256 -c -
+          tar -xzf rcodesign.tgz
+          export DPA_RCODESIGN="$PWD/apple-codesign-0.29.0-aarch64-apple-darwin/rcodesign"
+          python3 packaging/macos/create-signing-identity.py --certificate dist/DeviceProofAgent-macOS-Publisher.cer
+          bash packaging/macos/build-package.sh
+          python3 packaging/sign-package.py windows
+
+      - name: Reuse the original signatures when publishing an existing tag
+        if: steps.version.outputs.existing == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view --json tagName --jq .tagName)" = "$TAG"
+          gh release download "$TAG" --dir dist --pattern 'DeviceProofAgent-*'
+
+      - name: Check the seven release files and prepare ORAS
+        run: |
+          cd dist
+          mac="DeviceProofAgent-$VERSION-macos-universal2.pkg"
+          win="DeviceProofAgent-$VERSION-windows-x64.exe"
+          files=(DeviceProofAgent-*)
+          test "${#files[@]}" -eq 7
+          shasum -a 256 "$mac" | cmp - "$mac.sha256"
+          shasum -a 256 "$win" | cmp - "$win.sha256"
+          for cert in macOS-Publisher macos-Installer windows-Installer; do
+            openssl x509 -inform DER -in "DeviceProofAgent-$cert.cer" -noout -fingerprint -sha256
+          done
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o oras.tgz https://github.com/oras-project/oras/releases/download/v1.3.0/oras_1.3.0_darwin_arm64.tar.gz
+          echo 'e10c6552c02d5a7c7eaf7170d3b6f7f094b675a98a1e0edf4d4478a909447245  oras.tgz' | shasum -a 256 -c -
+          tar -xzf oras.tgz oras
+
+      - name: Publish GitHub Release from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXISTING: ${{ steps.version.outputs.existing }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release" --jq .object.sha)" = "$GITHUB_SHA"
+          if [[ "$EXISTING" == true ]]; then
+            gh release edit "$TAG" --target release --verify-tag --latest
+          else
+            notes="$RUNNER_TEMP/notes.md"
+            echo 'Windows x64 与 macOS 通用安装包使用自签名测试证书。请先核对发布者证书和 SHA-256，并按 README 配置服务。' > "$notes"
+            printf '\n## SHA-256\n```text\n' >> "$notes"
+            cat dist/*.sha256 >> "$notes"
+            echo '```' >> "$notes"
+            gh release create "$TAG" --target release --latest --title "Device Proof Agent $TAG" \
+              --notes-file "$notes" dist/DeviceProofAgent-*
+          fi
+          gh release download "$TAG" --dir published --pattern 'DeviceProofAgent-*'
+          diff -qr dist published
+
+      - name: Publish and verify the same files on GitHub Packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LC_ALL: C
+        run: |
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          published=$(gh release view "$TAG" --json publishedAt --jq .publishedAt)
+          package="ghcr.io/$GITHUB_REPOSITORY"
+          cd published
+          "$RUNNER_TEMP/oras" push --username "$GITHUB_ACTOR" --password-stdin \
+            --artifact-type application/vnd.device-proof-agent.installers.v1 \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$revision" \
+            --annotation "org.opencontainers.image.version=$VERSION" \
+            --annotation "org.opencontainers.image.created=$published" \
+            --annotation org.opencontainers.image.licenses=MIT \
+            --annotation "org.opencontainers.image.description=Windows x64 和 macOS 通用自签名测试安装包、校验文件与公开证书。使用 oras pull $package:$TAG 下载。" \
+            "$package:$TAG,$VERSION,latest" DeviceProofAgent-* <<< "$GH_TOKEN"
+          "$RUNNER_TEMP/oras" pull --username "$GITHUB_ACTOR" --password-stdin \
+            "$package:$TAG" -o ../verified <<< "$GH_TOKEN"
+          diff -qr . ../verified
