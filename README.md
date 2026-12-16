@@ -2,7 +2,7 @@
 
 供网页登录使用的本机设备证明服务，采用 [MIT 许可证](LICENSE)。Rust 负责协议、HTTPS 和升级，macOS 通过 Swift 调用 CryptoKit 与 IOKit，Windows 通过系统 API 调用 TPM 和网卡接口。
 
-[0.1.12 窗口版](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.12) 支持直接覆盖安装，新增双平台脱敏日志。新装及升级均自动启用内网动态验证，并在安装结束前检查系统服务。无需另外导入配置。Chrome 和 Edge 共用系统设备身份，无需浏览器扩展。
+[0.1.13 窗口版](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.13) 简化了设备验证窗口，点击取消会通知登录页并停止回传后续验证结果。新装及升级均自动启用内网动态验证，并在安装结束前检查系统服务。无需另外导入配置。Chrome 和 Edge 共用系统设备身份，无需浏览器扩展。
 
 服务先核对站点和签名挑战，再用本机密钥签署硬件信息并加密。网页只转交加密结果。服务端核验后自动完成首次绑定，已有绑定时拒绝换机。系统重装丢失密钥时需单独验证恢复。
 
@@ -10,8 +10,8 @@
 
 | 系统 | 安装包 | 运行方式与要求 |
 | --- | --- | --- |
-| macOS | `DeviceProofAgent-0.1.12-macos-universal2.pkg` | macOS 11 起，Intel 和 Apple Silicon 通用，由系统 LaunchDaemon 启动。设备签名需要可用的 Secure Enclave。 |
-| Windows | `DeviceProofAgent-0.1.12-windows.exe` | 统一包自动选择 x64 或 x86，注册 `DeviceProofAgent` 系统服务。最低支持 Windows 7 SP1，需通用 C 运行库及 SHA-2 签名支持。 |
+| macOS | `DeviceProofAgent-0.1.13-macos-universal2.pkg` | macOS 11 起，Intel 和 Apple Silicon 通用，由系统 LaunchDaemon 启动。设备签名需要可用的 Secure Enclave。 |
+| Windows | `DeviceProofAgent-0.1.13-windows.exe` | 统一包自动选择 x64 或 x86，注册 `DeviceProofAgent` 系统服务。最低支持 Windows 7 SP1，需通用 C 运行库及 SHA-2 签名支持。 |
 
 开发包可能使用测试签名，macOS 本地联调包的外层 PKG 可能未签名。分发前核对发布者、安装包签名及 SHA-256。正式 macOS 发布还需 Developer ID 签名和公证。安装包发布身份和设备签名身份分别管理。
 
@@ -63,7 +63,7 @@ Windows 实际位置跟随安装目录。每天第一条事件创建当日文件
 
 配置后在 Actions 中选择 **Release Device Proof Agent**，选择 `release` 分支并勾选 `verify_build`，即可演练完整构建与安装验证，不修改 Git 标签、Release 或 Packages。取消勾选可手动重试发布。
 
-v0.1.12 的 macOS 内部程序使用独立的本机自签名身份。以后托管构建的内部程序使用固定发布证书，需用旧版已绑定设备验收钥匙串访问和覆盖升级。自签名包仍受终端的系统信任策略约束，此流程不执行 Apple Developer ID 公证。
+v0.1.12 的 macOS 内部程序使用独立的本机自签名身份。从 v0.1.13 起，托管构建的内部程序使用固定发布证书，需用旧版已绑定设备验收钥匙串访问和覆盖升级。自签名包仍受终端的系统信任策略约束，此流程不执行 Apple Developer ID 公证。
 
 ## 无扩展窗口版构建
 
@@ -71,7 +71,7 @@ v0.1.12 的 macOS 内部程序使用独立的本机自签名身份。以后托�
 
 ```sh
 unset DPA_PACKAGE_CONFIG DPA_NATIVE_PROFILE
-export DPA_OUTPUT_DIR="$PWD/dist/v0.1.12"
+export DPA_OUTPUT_DIR="$PWD/dist/v0.1.13"
 bash packaging/macos/build-package.sh
 python3 packaging/sign-package.py windows --arch all
 ```
@@ -86,7 +86,7 @@ python3 packaging/sign-package.py windows --arch all
 
 每次正式更换文件都要递增版本号。打包脚本对最终文件计算 SHA-256，并在同一目录生成 `DeviceProofAgent-macos.json` 与 `DeviceProofAgent-windows.json`。签名覆盖专用用途前缀、系统、版本、文件名、字节数和 SHA-256。NCC 用固化的公钥验签，公钥不从下载目录获取。发布者密钥与登录密码加密、挑战签名、设备签名和自动更新协议的密钥相互独立。仅轮换发布公钥时才需要重新分发登录页的信任配置。
 
-在配套 NCC 的前端源码目录，首次使用 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" 0.1.12 "$STAGE" --profile-dir "$PUBLIC_DIR" --build`。后续在已有受控暂存目录执行 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" --refresh "$STAGE"`，先分发版本化安装包，最后替换 `uap/public/DeviceProofAgent/DeviceProofAgent-downloads.json`。不需要重新构建登录页。仅发布一个系统时，输入目录只放该平台的安装包及签名清单。
+在配套 NCC 的前端源码目录，首次使用 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" 0.1.13 "$STAGE" --profile-dir "$PUBLIC_DIR" --build`。后续在已有受控暂存目录执行 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" --refresh "$STAGE"`，先分发版本化安装包，最后替换 `uap/public/DeviceProofAgent/DeviceProofAgent-downloads.json`。不需要重新构建登录页。仅发布一个系统时，输入目录只放该平台的安装包及签名清单。
 
 ### NCC 网页构建用的公开配置
 

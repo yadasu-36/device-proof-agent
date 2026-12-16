@@ -8,20 +8,10 @@
   <script src="/verify.js" defer></script>
 </head>
 <body>
-  <main class="dialog" aria-labelledby="dialog-title">
-    <header class="dialog-header">
-      <div class="badge">独立安全窗口</div>
-      <h1 id="dialog-title" class="dialog-title">本机安全验证</h1>
-      <p id="status" class="dialog-desc" role="status" aria-live="polite">正在连接安全组件…</p>
-    </header>
-
-    <div class="actions">
-      <button type="button" id="cancel" class="btn btn-secondary">取消</button>
-    </div>
-
-    <footer class="dialog-footer">
-      设备验证完成后，此窗口会自动关闭。
-    </footer>
+  <main class="verify-shell">
+    <div class="verify-spinner" aria-hidden="true"></div>
+    <p id="status" class="verify-status" role="status" aria-live="polite">正在验证本机设备…</p>
+    <button type="button" id="cancel" class="verify-cancel">取消</button>
   </main>
 </body>
 </html>

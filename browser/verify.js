@@ -4,7 +4,6 @@
     const channel = 'org.deviceproof.window.v1';
     const bridge = location.pathname === '/bridge';
     const parent = bridge ? window.parent : window.opener;
-    const status = document.getElementById('status');
     const close = () => {
         if (!bridge) window.close();
     };
@@ -21,12 +20,30 @@
     let port;
     let session;
     let waiting = false;
-    if (!bridge) document.getElementById('cancel').addEventListener('click', close);
+    let cancelled = false;
+    const cancel = () => {
+        if (cancelled) return;
+        cancelled = true;
+        session = null;
+        window.removeEventListener('message', connect);
+        if (port) {
+            port.onmessage = null;
+            try {
+                port.postMessage({error: 'window_cancelled'});
+            } catch (_) {
+                // Ignore port errors while closing.
+            }
+        }
+        close();
+    };
+    if (!bridge) document.getElementById('cancel').addEventListener('click', cancel);
     const expired = setTimeout(close, 300000);
     const watch = setInterval(() => { if (parent.closed) close(); }, 500);
     window.addEventListener('pagehide', () => {
+        cancelled = true;
         clearInterval(watch);
         clearTimeout(expired);
+        window.removeEventListener('message', connect);
         port?.close();
         session = null;
     });
@@ -40,10 +57,11 @@
         return response.json();
     }
     async function request({data: message}) {
-        if (waiting || !session || !Number.isSafeInteger(message?.id)) return;
+        if (cancelled || waiting || !session || !Number.isSafeInteger(message?.id)) return;
         waiting = true;
         const reply = result => {
             waiting = false;
+            if (cancelled || !port) return;
             port.postMessage({id: message.id, ...result});
         };
         try {
@@ -64,12 +82,13 @@
         }
     }
     async function connect(event) {
-        if (event.source !== parent || event.origin !== site || event.data?.channel !== channel ||
+        if (cancelled || event.source !== parent || event.origin !== site || event.data?.channel !== channel ||
             event.ports.length !== 1 || port) return;
         window.removeEventListener('message', connect);
         port = event.ports[0];
         try {
             const start = await post('/v2/start', {origin: event.origin, path: event.data.path});
+            if (cancelled) return;
             if (start.siteContext) {
                 const signature = await new Promise((resolve, reject) => {
                     port.onmessage = ({data}) => {
@@ -82,17 +101,20 @@
                     };
                     port.postMessage({siteContext: start.siteContext});
                 });
+                if (cancelled) return;
                 session = await post('/v2/authorize', {handle: start.handle, signature});
             } else if (!bridge) {
                 session = start;
             } else {
                 throw new Error('origin_denied');
             }
+            if (cancelled) return;
             port.onmessage = request;
-            if (status) status.textContent = '正在验证本机设备…';
             port.postMessage({ready: true});
         } catch (error) {
-            port.postMessage({error: error.message === 'origin_denied' ? 'origin_denied' : 'disconnected'});
+            if (!cancelled) {
+                port.postMessage({error: error.message === 'origin_denied' ? 'origin_denied' : 'disconnected'});
+            }
         }
     }
     window.addEventListener('message', connect);
