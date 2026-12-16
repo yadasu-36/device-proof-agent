@@ -48,6 +48,23 @@ Windows 实际位置跟随安装目录。每天第一条事件创建当日文件
 
 日志只记录时间、版本、系统、进程号、预定义操作与结果码，部分事件包含耗时和系统错误号。账号、站点地址、路径、设备标识、MAC 地址、序列号、密钥、令牌、签名及请求响应正文均不写入。安装包在程序能运行前就被系统拦截时，请查看 macOS 的 `/var/log/install.log` 或 Windows 的安装提示及系统事件。
 
+## 从 release 分支自动发布
+
+推送到 `release` 会触发 [正式发布工作流](.github/workflows/release.yml)。开发分支和 PR 不触发发布。发新版时先修改 `Cargo.toml` 的数字版本并更新 `Cargo.lock`，确认改动和测试后推送 `release`。可以在 GitHub Desktop 上完成推送。不要在发布提交里使用 `[skip ci]`。
+
+- 新版在 GitHub 托管的 Mac 上从分支提交构建，使用固定发布身份签署 macOS 通用 PKG、Windows x64 和 x86 子安装器、统一 EXE 及 NCC 下载清单。签名材料缺失或公钥不匹配时停止。
+- 工作流检查双架构、证书、两个清单的签名、文件名、版本、大小和 SHA-256，在隔离的 Mac 上启动包内服务，再用同一份 EXE 在 Windows Server 2022 和 2025 上测试新装、覆盖、重启、日志与卸载。全部通过后发布 GitHub Release 并回读附件。
+- GitHub Packages 保存相同的 9 个公开文件，包括两个安装包、两个 SHA-256、两个签名清单和三份公开证书。通过 `oras pull ghcr.io/yadasu-36/device-proof-agent:latest` 下载。带 v 的版本号、纯版本号和 `latest` 指向同一摘要。
+- 已有版本只允许同步当前最新正式版。构建输入必须与版本标签一致，重跑会复用 Release 原附件，校验后补同步 Packages。工作流拒绝覆盖内容不同的版本或把 `latest` 回退到旧版。
+
+### 首次配置 GitHub Actions 签名
+
+在原签名 Mac 上用具有仓库管理权限的 GitHub CLI 登录，运行 `python3 -B .github/release/signing.py configure`。这一步读取钥匙串中已有的发布身份，先与 `packaging/publisher.pem` 核对，再由 GitHub CLI 通过标准输入加密写入 `device-proof-release` 环境的 `DPA_PUBLISHER_KEY_B64` 和 `DPA_PUBLISHER_PASSWORD`。环境只允许 `release` 分支部署。限制能够推送和合并到该分支的人员，并审查所有签名、构建和工作流改动。勿将签名材料复制到文件、命令行参数或聊天。
+
+配置后在 Actions 中选择 **Release Device Proof Agent**，选择 `release` 分支并勾选 `verify_build`，即可演练完整构建与安装验证，不修改 Git 标签、Release 或 Packages。取消勾选可手动重试发布。
+
+v0.1.12 的 macOS 内部程序使用独立的本机自签名身份。以后托管构建的内部程序使用固定发布证书，需用旧版已绑定设备验收钥匙串访问和覆盖升级。自签名包仍受终端的系统信任策略约束，此流程不执行 Apple Developer ID 公证。
+
 ## 无扩展窗口版构建
 
 通用安装包仅选择窗口服务模式。构建时不需要连接业务系统或提供环境配置。macOS 默认只生成一个通用包。Windows 原生构建使用 `packaging/windows/build-package.ps1`，无需传入 `-Configuration`。
@@ -63,7 +80,7 @@ python3 packaging/sign-package.py windows --arch all
 
 ### 固定发布公钥和 NCC 升级
 
-`packaging/publisher.pem` 保存发布者公开证书。配套私钥只保存在签名机当前用户的 macOS 钥匙串，不能通过安装包恢复。首次建立独立发布身份才运行 `python3 -B packaging/publisher.py initialize`。仓库已有公开证书时禁止重复初始化。密钥丢失或不匹配会终止签名。使用受控方式备份钥匙串，迁移签名机时先恢复原身份，并核对公钥指纹。
+`packaging/publisher.pem` 保存发布者公开证书。本地发布身份保存在签名机当前用户的 macOS 钥匙串。云端签名使用上述受限 GitHub Actions 环境。安装包不能恢复私钥。首次建立独立发布身份才运行 `python3 -B packaging/publisher.py initialize`。仓库已有公开证书时禁止重复初始化。密钥丢失或不匹配会终止签名。使用受控方式备份钥匙串，迁移签名机时先恢复原身份，并核对公钥指纹。
 
 本地签名采用固定的 RSA-3072 发布密钥。Windows 的 x64 和 x86 子安装器、服务程序、卸载程序与统一 EXE 都使用该身份。macOS 本地 PKG 使用该身份，内部程序沿用原代码签名身份。Developer ID 正式签名及公证与下载清单验签分别核对。未签名的本地调试包不会生成下载清单。
 
