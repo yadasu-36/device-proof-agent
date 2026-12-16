@@ -3,9 +3,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
 import subprocess
 import tempfile
+
+from publisher import CERTIFICATE, open_publisher, openssl, write_manifest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,28 +17,12 @@ def run(arguments, **options):
     return subprocess.run(arguments, check=True, **options)
 
 
-def self_signed_certificate(directory, platform):
-    password = secrets.token_urlsafe(40)
-    environment = dict(os.environ, DPA_BUILD_PASSWORD=password)
-    key = directory / "publisher.enc"
-    certificate = directory / "publisher.pem"
-    run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072",
-         "-aes-256-cbc", "-pass", "env:DPA_BUILD_PASSWORD", "-out", key],
-        env=environment, stderr=subprocess.PIPE)
-    run(["openssl", "req", "-new", "-x509", "-sha256", "-key", key, "-days", "365",
-         "-passin", "env:DPA_BUILD_PASSWORD", "-out", certificate,
-         "-subj", f"/CN=Device Proof Agent {platform} Test Publisher",
-         "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "keyUsage=critical,digitalSignature",
-         "-addext", "extendedKeyUsage=codeSigning"], env=environment)
-    return environment
-
-
-def sign_windows_file(path, directory, environment):
+def sign_windows_file(path, directory, password):
     signed = directory / "signed.exe"
     certificate = directory / "publisher.pem"
     run(["osslsigncode", "sign", "-certs", certificate, "-key", directory / "publisher.enc",
          "-readpass", "-", "-h", "sha256", "-in", path, "-out", signed],
-        input=(environment["DPA_BUILD_PASSWORD"] + "\n").encode())
+        input=(password + "\n").encode())
     run(["osslsigncode", "verify", "-CAfile", certificate, "-in", signed], stdout=subprocess.PIPE)
     signed.replace(path)
 
@@ -47,8 +32,8 @@ def cargo_metadata():
                           cwd=ROOT, stdout=subprocess.PIPE).stdout)
 
 
-def publish_windows_file(installer, directory, environment):
-    sign_windows_file(installer, directory, environment)
+def publish_windows_file(installer, directory, password):
+    sign_windows_file(installer, directory, password)
     output = DIST / installer.name
     installer.replace(output)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
@@ -56,12 +41,14 @@ def publish_windows_file(installer, directory, environment):
     print(output)
 
 
-def bundle_windows(source, directory, environment):
+def bundle_windows(source, directory, password):
     version = cargo_metadata()["packages"][0]["version"]
     source = source.resolve(strict=True)
     certificate = source / "DeviceProofAgent-windows-Installer.cer"
     trusted = directory / "payload.pem"
     run(["openssl", "x509", "-inform", "DER", "-in", certificate, "-out", trusted])
+    if openssl("x509", "-in", trusted, "-pubkey", "-noout") != openssl("x509", "-in", CERTIFICATE, "-pubkey", "-noout"):
+        raise ValueError("Refusing to bundle installers from a different publisher")
     inputs = []
     for arch in ("x64", "x86"):
         name = f"DeviceProofAgent-{version}-windows-{arch}.exe"
@@ -77,29 +64,40 @@ def bundle_windows(source, directory, environment):
     bundle = directory / f"DeviceProofAgent-{version}-windows.exe"
     run(["makensis", "-V2", f"-DAPP_VERSION={version}", *inputs, f"-DOUTPUT_FILE={bundle}",
          ROOT / "packaging/windows/universal.nsi"], cwd=ROOT)
-    publish_windows_file(bundle, directory, environment)
+    publish_windows_file(bundle, directory, password)
+    write_manifest(DIST / bundle.name)
     if source != DIST:
         (DIST / certificate.name).write_bytes(certificate.read_bytes())
 
 
-def build_windows(directory, environment, architecture):
+def build_windows(directory, password, architecture):
     metadata = cargo_metadata()
     version = metadata["packages"][0]["version"]
     cpu = {"x64": "x86_64", "x86": "i686"}[architecture]
     target = f"{cpu}-win7-windows-gnu"
     build = ["cargo", "build", "--release", "--locked", "--target", target]
     libraries = run(["rustc", "--print", "target-libdir", "--target", target], stdout=subprocess.PIPE, text=True).stdout.strip()
-    configuration = Path(os.environ["DPA_PACKAGE_CONFIG"]).resolve(strict=True)
-    profile = json.loads(configuration.read_bytes())
-    native = "extensionIds" in profile or "window" in profile
+    source = os.environ.get("DPA_PACKAGE_CONFIG")
+    configuration = Path(source).resolve(strict=True) if source else None
+    profile = json.loads(configuration.read_bytes()) if configuration else {}
+    window = configuration is None or "window" in profile
+    mode = []
     build_environment = os.environ.copy()
     build_environment.pop("DPA_NATIVE_PROFILE", None)
     build_environment.pop("DPA_SYSTEM_SERVICE", None)
-    if native:
-        build_environment["DPA_NATIVE_PROFILE"] = json.dumps(profile, separators=(",", ":"))
-        build_environment["DPA_SYSTEM_SERVICE"] = "1"
-    validation = ["cargo", "run", "--locked", "--release", "--quiet", "--", "--config", configuration, "--check-config"]
-    run(validation, cwd=ROOT, env=build_environment)
+    if window:
+        build_environment["DPA_SYSTEM_SERVICE"] = "window"
+        mode.extend(["-DNATIVE_MESSAGING", "-DVERIFY_WINDOW"])
+    else:
+        mode.append(f"-DCONFIG_FILE={configuration}")
+        if "extensionIds" in profile:
+            build_environment["DPA_SYSTEM_SERVICE"] = "extension"
+            mode.append("-DNATIVE_MESSAGING")
+            if (configuration.parent / "extension.zip").is_file():
+                mode.append(f"-DBROWSER_BUNDLE={configuration.parent}")
+    if configuration:
+        validation = ["cargo", "run", "--locked", "--release", "--quiet", "--", "--config", configuration, "--check-config"]
+        run(validation, cwd=ROOT, env=build_environment)
     target_key = target.replace("-", "_")
     compiler = f"{cpu}-w64-mingw32-gcc"
     build_environment[f"CARGO_TARGET_{target_key.upper()}_LINKER"] = compiler
@@ -111,22 +109,17 @@ def build_windows(directory, environment, architecture):
     run(build, cwd=ROOT, env=build_environment)
     binary = directory / "device-proof-agent.exe"
     binary.write_bytes((Path(metadata["target_directory"]) / target / "release" / binary.name).read_bytes())
-    sign_windows_file(binary, directory, environment)
+    sign_windows_file(binary, directory, password)
     installer = directory / f"DeviceProofAgent-{version}-windows-{architecture}.exe"
-    mode = ["-DNATIVE_MESSAGING"] if native else []
-    if 'window' in profile:
-        mode.append('-DVERIFY_WINDOW')
-    elif native and (configuration.parent / 'extension.zip').is_file():
-        mode.append(f'-DBROWSER_BUNDLE={configuration.parent}')
     run(["makensis", "-V2", *mode, f"-DAPP_VERSION={version}", f"-DAPP_ARCH={architecture}", f"-DAGENT_BINARY={binary}",
-         f"-DCONFIG_FILE={configuration}", f"-DOUTPUT_FILE={installer}",
-         f"-DCROSS_SIGNER={Path(__file__).resolve()}", ROOT / "packaging/windows/installer.nsi"],
-        env=dict(environment, DPA_SIGNING_DIRECTORY=str(directory)), cwd=ROOT)
-    publish_windows_file(installer, directory, environment)
+         f"-DOUTPUT_FILE={installer}", f"-DCROSS_SIGNER={Path(__file__).resolve()}", ROOT / "packaging/windows/installer.nsi"],
+        cwd=ROOT)
+    publish_windows_file(installer, directory, password)
+    return window
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Create self-signed local test packages")
+    parser = argparse.ArgumentParser(description="Sign packages with the pinned local publisher")
     commands = parser.add_subparsers(dest="platform", required=True)
     mac = commands.add_parser("macos")
     mac.add_argument("source", type=Path)
@@ -137,31 +130,31 @@ def main():
     bundle.add_argument("source", type=Path, help="Directory containing installers, SHA-256 files and signing certificate")
     commands.add_parser("uninstaller").add_argument("source", type=Path)
     options = parser.parse_args()
-    if options.platform == "windows" and not os.environ.get("DPA_PACKAGE_CONFIG"):
-        parser.error("DPA_PACKAGE_CONFIG must name a validated deployment configuration")
-    if options.platform == "uninstaller":
-        sign_windows_file(options.source, Path(os.environ["DPA_SIGNING_DIRECTORY"]), os.environ)
-        return
-    DIST.mkdir(exist_ok=True)
+    DIST.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dpa-sign-") as staging:
         directory = Path(staging)
-        environment = self_signed_certificate(directory, options.platform)
+        password = open_publisher(directory)
+        if options.platform == "uninstaller":
+            sign_windows_file(options.source, directory, password)
+            return
         certificate = directory / "publisher.pem"
+        if options.platform != "windows-bundle":
+            run(["openssl", "x509", "-in", certificate, "-outform", "DER", "-out",
+                 DIST / f"DeviceProofAgent-{options.platform}-Installer.cer"])
         if options.platform == "macos":
             tool = os.environ.get("DPA_RCODESIGN", ROOT / "target/signing-tools/bin/rcodesign")
-            private_key = run(["openssl", "pkey", "-in", directory / "publisher.enc", "-passin", "env:DPA_BUILD_PASSWORD"],
-                              env=environment, stdout=subprocess.PIPE).stdout
-            run([tool, "sign", "--pem-file", "/dev/stdin", "--timestamp-url", "none", options.source, directory / "signed.pkg"],
-                input=private_key + certificate.read_bytes())
+            private_key = openssl("pkey", "-in", directory / "publisher.enc", "-passin", "stdin",
+                                  data=(password + "\n").encode("ascii"))
+            run([tool, "sign", "--pem-file", "/dev/stdin", "--timestamp-url", "none",
+                 options.source, directory / "signed.pkg"], input=private_key + certificate.read_bytes())
             (directory / "signed.pkg").replace(options.output)
         elif options.platform == "windows-bundle":
-            bundle_windows(options.source, directory, environment)
+            bundle_windows(options.source, directory, password)
         else:
             architectures = ["x64", "x86"] if options.arch == "all" else [options.arch]
-            for architecture in architectures:
-                build_windows(directory, environment, architecture)
-        run(["openssl", "x509", "-in", certificate, "-outform", "DER", "-out",
-             DIST / f"DeviceProofAgent-{options.platform}-Installer.cer"])
+            window_modes = [build_windows(directory, password, arch) for arch in architectures]
+            if options.arch == "all" and all(window_modes):
+                bundle_windows(DIST, directory, password)
 
 
 if __name__ == "__main__":

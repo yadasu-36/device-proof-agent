@@ -2,44 +2,125 @@
 
 供网页登录使用的本机设备证明服务，采用 [MIT 许可证](LICENSE)。Rust 负责协议、HTTPS 和升级，macOS 通过 Swift 调用 CryptoKit 与 IOKit，Windows 通过系统 API 调用 TPM 和网卡接口。
 
-## Windows v0.1.9
+[0.1.12 窗口版](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.12) 支持直接覆盖安装，新增双平台脱敏日志。新装及升级均自动启用内网动态验证，并在安装结束前检查系统服务。无需另外导入配置。Chrome 和 Edge 共用系统设备身份，无需浏览器扩展。
 
-从 [Windows 发布页](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.9) 下载 `DeviceProofAgent-0.1.9-windows.exe` 和对应的 SHA-256 校验文件。安装包自动选择 x64 或 x86，不支持 ARM64。最低支持 Windows 7 SP1，需要通用 C 运行库和 SHA-2 签名支持。请以管理员身份安装，静默安装可传入 `/S`。安装完成后可用 `sc.exe query DeviceProofAgent` 查看服务状态，在安装目录运行 `device-proof-agent.exe --check-running` 检查服务。无需浏览器扩展。
-
-统一安装包和内部组件均使用自签名测试证书。外层 EXE 对应 `DeviceProofAgent-windows-bundle-Installer.cer`，内置安装器、服务程序和卸载程序对应 `DeviceProofAgent-windows-Installer.cer`。请用统一包对应的 SHA-256 校验下载文件。
-
-Windows 8 及以上优先使用 TPM 2.0。系统明确报告找不到 TPM 时，服务使用 Windows 自带的软件 CNG 密钥，无需安装额外组件。Windows 7 SP1 沿用软件 CNG。服务端必须明确允许 `windows_legacy_cng` 才能接受软件密钥签名。TPM 查询异常、模拟器和 TPM 1.2 不会触发自动切换。若已绑定的设备改用另一种密钥，需按服务端的设备恢复流程处理。
-
-此包内置配对公钥，供配套服务端联调。支持本机回环 HTTP 入口和内网 IPv4 的 HTTP 端口 `8012`、`19080`，站点须通过签名验证。固定站点列表为空，原有固定 HTTPS 入口不可用。已有固定站点配置的安装不能直接覆盖升级，请保留原配置和设备身份，先核对迁移方案。
-
-构建窗口版时，先用 `python3 -B browser/window.py deployment.json window.json` 生成公开配置。仅使用动态内网地址时将 `allowedOrigins` 设为空数组，指定 `privateHttpPorts`、登录路径和配对公钥。按顺序执行以下命令，第二步校验并原样封装两个已签名安装器。
-
-```sh
-DPA_PACKAGE_CONFIG="$PWD/window.json" python3 packaging/sign-package.py windows --arch all
-DPA_OUTPUT_DIR="$PWD/dist/universal" python3 packaging/sign-package.py windows-bundle "$PWD/dist"
-```
-
-## v0.1.0 旧版 HTTPS 直连说明
-
-下文仅适用于 [v0.1.0 的源码与安装包](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.0)。
-
-网页把服务端签名的短期挑战交给 `https://127.0.0.1:47321`。程序先验签，再用设备密钥签署挑战和硬件信息，最后用服务端专用公钥加密。网页只转交密文，无法从响应读取明文序列号、UUID 或 MAC。首次绑定和恢复需要本机确认。
+服务先核对站点和签名挑战，再用本机密钥签署硬件信息并加密。网页只转交加密结果。服务端核验后自动完成首次绑定，已有绑定时拒绝换机。系统重装丢失密钥时需单独验证恢复。
 
 ## 安装
 
 | 系统 | 安装包 | 运行方式与要求 |
 | --- | --- | --- |
-| macOS | `dist/DeviceProofAgent-0.1.0-macos-universal2.pkg` | Intel 和 Apple Silicon 通用，安装到 `/Library/Application Support/Device Proof Agent`，由 LaunchDaemon 启动。设备签名需要可用的 Secure Enclave。 |
-| Windows | `dist/DeviceProofAgent-0.1.0-windows-x64.exe` | x64，安装到 `%LOCALAPPDATA%\Programs\Device Proof Agent`，按当前用户启动。设备签名需要支持 P-256 的 TPM 2.0。 |
+| macOS | `DeviceProofAgent-0.1.12-macos-universal2.pkg` | macOS 11 起，Intel 和 Apple Silicon 通用，由系统 LaunchDaemon 启动。设备签名需要可用的 Secure Enclave。 |
+| Windows | `DeviceProofAgent-0.1.12-windows.exe` | 统一包自动选择 x64 或 x86，注册 `DeviceProofAgent` 系统服务。最低支持 Windows 7 SP1，需通用 C 运行库及 SHA-2 签名支持。 |
 
-这些是自签名测试包。先从可信渠道核对发布证书指纹和安装包 SHA-256。系统可能提示发布者不受信任。安装包签名证书、本机 HTTPS 证书、设备签名公钥、服务端挑战公钥、证明加密公钥、升级清单公钥分别管理。不要把发布证书当作本机 HTTPS 证书。
+开发包可能使用测试签名，macOS 本地联调包的外层 PKG 可能未签名。分发前核对发布者、安装包签名及 SHA-256。正式 macOS 发布还需 Developer ID 签名和公证。安装包发布身份和设备签名身份分别管理。
 
-## 配置与启用
+## 新装和覆盖升级
 
-1. 安装会生成本机 TLS 凭据及公开的 `loopback.cer`。浏览器需通过受管策略或经核验的本机证书信任配置接受这张证书。程序不会静默修改系统根信任。按实际使用的浏览器逐一验证。
-2. 在安装目录的 `config.json` 中填写 `allowedOrigins`、`challengePublicKey` 和 `proofEncryptionPublicKey`。默认模板留空，未配置时服务不会启动。公钥必须是不同的 P-256 X.509 SPKI DER，使用无填充 Base64URL。仅配置精确的 HTTPS 来源，例如 `https://login.example.test`，不要带末尾斜杠。
-3. 用安装目录下的程序执行 `--config <配置路径> --check-config`，成功后重新运行同一安装包以登记启动项。覆盖安装保留已配置的 `config.json`。如需预配置安装包，macOS 构建前设置 `DPA_PACKAGE_CONFIG`，Windows 原生构建使用 `-Configuration`。
-4. 通过配置内的网页来源访问 `/v1/health` 和 `/v1/device/capabilities`。浏览器可能还需要本地网络访问授权。首次使用时 `deviceSigningReady` 为 `false`，最近一次成功完成签名和加密后才变为 `true`。
+直接运行与操作系统匹配的安装包，按系统提示完成安装授权。保留原安装，升级期间组件会短暂重启。
+
+- 新装自动生成一份 `config.json`，启用 `window.signedIntranet`。标准 NCC 登录路径和本地开发路径都可使用。内网 HTTP 不用登记 IP 或端口。新装不会默认信任任何 HTTPS 来源。
+- 升级旧窗口版先核验原配对关系，保留环境名、原有 HTTPS 入口和登录路径，移除固定 HTTP 入口、端口列表及内置公钥的重复副本。服务仍使用原设备密钥。若发现配置损坏或配对不匹配，停止升级并保留原配置。
+- 安装器先暂存新配置，再替换生效文件。服务启动并通过自检后，删除安装器创建的旧程序和配置备份。重复覆盖不会追加新配置项。遇到启动失败时恢复原程序和配置。遇到中断或恢复失败时保留必要的恢复文件供排查。
+- macOS 将配置保存在 `/Library/Application Support/Device Proof Agent/config.json`，Windows 保存在服务安装目录。设备密钥由系统保管，配置不包含设备私钥。升级无需清理钥匙串、删除设备绑定或卸载原服务。
+- NCC 登录接口也需要启用相同配对公钥对应的动态签名策略。客户端安装成功后还需验证实际网页入口及业务登录。
+
+## 系统服务
+
+安装、维护和卸载由管理员操作。程序不提供自启开关。Windows 使用 `DeviceProofAgent` 服务和专用虚拟账户，普通用户保留查询权限。macOS 使用 `system/org.deviceproof.agent`，文件归 `root:wheel`。在受管 Mac 上通过 MDM 下发 [后台项目管理模板](packaging/macos/ManagedLoginItem.mobileconfig)。单独安装 PKG 无法保证所有版本的系统设置开关都被锁定。
+
+窗口版只监听 `127.0.0.1:47322`。登录页面通过顶层窗口和专用消息通道发起检查。运行安装目录中的 `device-proof-agent --check-running` 可检查系统服务版本和能力，业务验收还要核对登录结果和服务端绑定。独立开发模式可在运行时用 `DPA_NATIVE_PROFILE` 传入窗口配置并执行 `--development-window`。它在 Mac 用户钥匙串使用专用测试身份，无法代替系统服务完成旧账号的设备验证。
+
+Windows 8 及以上优先使用 TPM 2.0。仅 Windows 7 SP1 和系统明确报告无 TPM 的设备使用软件 CNG 密钥，需要服务端显式接受 `windows_legacy_cng`。查询异常不会自动切换到软件密钥。已有密钥沿用原算法。版本和密钥来源字段不能独立证明硬件真实性。旧版按用户安装的密钥不可直接转交系统服务，发现旧版用户自启时安装会停止，需先核对迁移和恢复方式。
+
+### 本机日志
+
+安装程序和系统服务共用按天生成的 JSON 行日志。管理员排查时按故障发生时的本机日期查找文件。
+
+| 系统 | 默认日志文件 |
+| --- | --- |
+| macOS | `/Library/Logs/DeviceProofAgent/agent-YYYY-MM-DD.log` |
+| Windows | `C:\Program Files\Device Proof Agent\Logs\agent-YYYY-MM-DD.log` |
+
+Windows 实际位置跟随安装目录。每天第一条事件创建当日文件，同一天重启或覆盖安装继续追加。保留当天和之前 29 个自然日。服务空闲时每分钟检查日期，停机后在下次写日志时补清。卸载后保留已有日志，旧版 macOS 的 `agent.log` 不再写入，也不参与自动清理。
+
+先查 `operation`、`result` 和 `code`。例如 `config.prepare / staged` 表示已生成待启用的配置，`install / registration_failed` 表示服务注册失败，`window.bind / address_in_use` 表示窗口端口已被占用。无 TPM 时，`tpm / absent_using_cng` 表示系统已明确报告无 TPM 并选用软件密钥。设备证明成功只表示本地处理完成，登录是否获准以 NCC 为准。
+
+日志只记录时间、版本、系统、进程号、预定义操作与结果码，部分事件包含耗时和系统错误号。账号、站点地址、路径、设备标识、MAC 地址、序列号、密钥、令牌、签名及请求响应正文均不写入。安装包在程序能运行前就被系统拦截时，请查看 macOS 的 `/var/log/install.log` 或 Windows 的安装提示及系统事件。
+
+## 无扩展窗口版构建
+
+通用安装包仅选择窗口服务模式。构建时不需要连接业务系统或提供环境配置。macOS 默认只生成一个通用包。Windows 原生构建使用 `packaging/windows/build-package.ps1`，无需传入 `-Configuration`。
+
+```sh
+unset DPA_PACKAGE_CONFIG DPA_NATIVE_PROFILE
+export DPA_OUTPUT_DIR="$PWD/dist/v0.1.12"
+bash packaging/macos/build-package.sh
+python3 packaging/sign-package.py windows --arch all
+```
+
+请为每个版本使用单独的输出目录。保留旧命令传入窗口版配置时，构建脚本只校验配置。旧扩展和 HTTPS 直连的专用构建仍携带各自的部署文件，须与通用安装包分开存放。
+
+### 固定发布公钥和 NCC 升级
+
+`packaging/publisher.pem` 保存发布者公开证书。配套私钥只保存在签名机当前用户的 macOS 钥匙串，不能通过安装包恢复。首次建立独立发布身份才运行 `python3 -B packaging/publisher.py initialize`。仓库已有公开证书时禁止重复初始化。密钥丢失或不匹配会终止签名。使用受控方式备份钥匙串，迁移签名机时先恢复原身份，并核对公钥指纹。
+
+本地签名采用固定的 RSA-3072 发布密钥。Windows 的 x64 和 x86 子安装器、服务程序、卸载程序与统一 EXE 都使用该身份。macOS 本地 PKG 使用该身份，内部程序沿用原代码签名身份。Developer ID 正式签名及公证与下载清单验签分别核对。未签名的本地调试包不会生成下载清单。
+
+每次正式更换文件都要递增版本号。打包脚本对最终文件计算 SHA-256，并在同一目录生成 `DeviceProofAgent-macos.json` 与 `DeviceProofAgent-windows.json`。签名覆盖专用用途前缀、系统、版本、文件名、字节数和 SHA-256。NCC 用固化的公钥验签，公钥不从下载目录获取。发布者密钥与登录密码加密、挑战签名、设备签名和自动更新协议的密钥相互独立。仅轮换发布公钥时才需要重新分发登录页的信任配置。
+
+在配套 NCC 的前端源码目录，首次使用 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" 0.1.12 "$STAGE" --profile-dir "$PUBLIC_DIR" --build`。后续在已有受控暂存目录执行 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" --refresh "$STAGE"`，先分发版本化安装包，最后替换 `uap/public/DeviceProofAgent/DeviceProofAgent-downloads.json`。不需要重新构建登录页。仅发布一个系统时，输入目录只放该平台的安装包及签名清单。
+
+### NCC 网页构建用的公开配置
+
+此文件供网页打包和管理员校验使用，终端安装时自动生成本地配置。部署输入包含 `environment`、`allowedOrigins`、`loginPaths` 及可选的 `signedIntranet` 或旧版 `privateHttpPorts`。可以用旧版 `window.json` 作输入。生成器只导出这些站点设置，不复制公钥。升级时，旧文件里已有的任一公钥与内置值不符都会拒绝启用。每个环境使用独立目录，文件不得写入公开构建产物目录。
+
+```sh
+python3 -B browser/window.py "$DEPLOYMENT_JSON" "$PROFILE_DIR/window.json"
+(cd "$PROFILE_DIR" && shasum -a 256 window.json > window.json.sha256)
+```
+
+窗口版统一连接本机 `127.0.0.1:47322`。`window.signedIntranet: true` 启用后，内网 HTTP 不需要预先登记网页 IP 或网页端口。`allowedOrigins` 可为空，或仅列出原有的精确 HTTPS 来源。`loginPaths` 仍须包含完整登录路径。组件使用浏览器实际提供的来源、路径及本次上下文核验 NCC 签名。默认 HTTP 端口在来源里省略，自定义端口自动参与签名。更换网段或外部端口不需要重装。
+
+### 配对公钥与轮换
+
+通用窗口版读取内置的 [加密公钥文件](packaging/window-pairing.bin)。三把公钥分别用于验证服务端挑战签名、加密设备证明和配对登录加密。服务启动时在内存中还原并校验公钥，之后复用已解析的配置。外部环境配置不能指定其他密钥。只有使用同一组配对公钥的服务端才能共用这个包。
+
+离线加密避免公钥以明文出现在包内。程序本身具备还原能力，不能用此方法保存私钥、口令或令牌。发布时还需验证安装包签名。设备证明通过原有 HPKE 协议单独加密，接收端只需要配对私钥及原登录挑战，无需读取安装包内的公钥文件。
+
+更换配对关系时，从可信渠道取得三把公钥，使用旧版公钥配置或含 `challengePublicKey`、`proofEncryptionPublicKey`、`loginPublicKey` 的 JSON。以下命令只生成候选文件，不覆盖现有配对。
+
+```sh
+cargo run --locked --example seal-pairing -- "$PUBLIC_KEYS_JSON" "$PROFILE_DIR/window-pairing.bin"
+```
+
+由部署负责人单独核对输出的公钥组 SHA-256，确认角色和接收方后再替换 `packaging/window-pairing.bin` 和 `src/native.rs` 的 `APPROVED_PAIRING_SHA256`，重新构建并签名。轮换前需要协调服务端和仍保存旧公钥的终端。更换主机或端口不需要重建公钥文件。
+
+## 兼容已有扩展部署
+
+`browser/offline.py` 从公开部署配置生成 `native.json`、签名 CRX3、更新清单及企业策略片段。配置包含 `environment`、`allowedOrigins`、`loginPaths`、`manifestKey`、`extensionIds`、`challengePublicKey` 和 `proofEncryptionPublicKey`。HTTP 入口另需 `loginPublicKey`。仅登记实际站点和精确登录路径。
+
+签名机需要 JDK 和 Python 3。`EXTENSION_KEYSTORE` 指向独立 JCEKS 文件，其中 `extension` 为 RSA 签名密钥别名。使用控制台输入口令或从凭据管理器经标准输入提供。密钥库只用于构建，随包分发的配置仅含公钥。`manifestKey` 是这个密钥的 SPKI 公钥经标准 Base64 编码的结果，`extensionIds` 只包含由该公钥计算的一个 ID。升级时保留签名密钥并递增版本号。
+
+- 安装器在系统服务的 `Browser` 子目录放置 `extension.crx`、`updates.xml` 和核对用的 `extension.zip`。本地更新无需单独搭建站点。内网模式拒绝同时配置其他扩展来源。
+- IT 按系统选择 `macos-policy.json` 或 `windows-policy.json`，将其中的扩展条目分别合入受管 Chrome 和 Edge 的 `ExtensionSettings`。`normal_installed` 允许用户禁用，`override_update_url` 保持从本机更新。安装包不写入企业策略。非受管电脑无法保证扩展自动启用。
+- Windows 默认按 `C:\Program Files` 生成本地清单和策略地址。如目标计算机的系统程序目录不同，构建时追加 `--windows-program-files 'D:\Program Files'`。更新时核对本地文件路径、扩展 ID、版本和实际连接。卸载时由管理端撤回本扩展的策略。
+
+```sh
+python3 -B browser/offline.py "$DEPLOYMENT_JSON" "$EXTENSION_KEYSTORE" "$BUNDLE"
+export DPA_PACKAGE_CONFIG="$BUNDLE/native.json"
+bash packaging/macos/build-package.sh
+python3 packaging/sign-package.py windows --arch all
+```
+
+上述命令用于自签测试。正式 macOS 包另设 `DPA_RELEASE=1`、`DPA_SIGNING_IDENTITY`、`DPA_INSTALLER_IDENTITY` 和 `DPA_NOTARY_PROFILE`。正式 Windows 包使用 `packaging/windows/build-package.ps1` 的 `-Release`、`-TimestampUrl`、`-Configuration`、`-CertificateThumbprint` 和 `-Architecture`。通过签名、时间戳及公证验证后再分发。每次升级都需复核原设备身份和重启后服务状态。
+
+## 旧版 HTTPS 直连
+
+1. 仅旧版直连部署需要 `https://127.0.0.1:47321` 和本机专属 `loopback.cer`。安装后按目标浏览器分别确认系统信任。macOS 授权中断时打开应用程序里的 Device Proof Agent Setup 继续。
+2. 构建前提供 `allowedOrigins`、`challengePublicKey` 和 `proofEncryptionPublicKey`。公钥必须是不同的 P-256 X.509 SPKI DER，使用无填充 Base64URL。只配置精确 HTTPS 来源。空模板不能打包。
+3. 使用 `--config <配置路径> --check-config` 检查配置，`--config <配置路径> --check-service <证书路径>` 验证默认信任、运行版本及每个站点的响应。
+4. 部署时可从配置内的网页来源访问 `/v1/health` 和 `/v1/device/capabilities`。首次使用时 `deviceSigningReady` 为 `false`，登录页不能用它阻止首次绑定。要做到登录过程无额外操作，部署时需提前完成本机证书信任及浏览器要求的本地网络权限配置。
 
 首次部署和恢复需要配套的服务端。设备签名证明本机密钥参与签署，仍需服务端独立核验硬件来源、账号绑定、事务时效和一次性消费。当前未接入远程硬件证明，`productionReady` 固定为 `false`。
 
@@ -68,7 +149,7 @@ bash packaging/macos/build-package.sh
 python3 packaging/sign-package.py windows
 ```
 
-macOS 可通过 `DPA_INSTALLER_IDENTITY` 指定安装器身份，默认测试签名依赖 `DPA_RCODESIGN` 或 `target/signing-tools/bin/rcodesign`。交叉构建 Windows 需要 MinGW、NSIS、OpenSSL 3 和 `osslsigncode`。测试打包会生成新的临时发布身份，正式升级应配置稳定的发布身份。Windows 原生构建运行 `packaging/windows/build-package.ps1`。
+macOS 可通过 `DPA_INSTALLER_IDENTITY` 指定安装器身份，默认测试签名依赖 `DPA_RCODESIGN` 或 `target/signing-tools/bin/rcodesign`。交叉构建 Windows 需要 MinGW、NSIS、OpenSSL 3 和 `osslsigncode`。以上两个打包命令默认输出到 `dist`，可用 `DPA_OUTPUT_DIR` 指定单独的版本目录，保留前一版的公开证书。已固定发布身份，构建机必须能访问匹配的签名密钥。Windows 原生构建运行 `packaging/windows/build-package.ps1`。
 
 开发时可用 `DPA_ALLOWED_ORIGINS`、`DPA_CHALLENGE_PUBLIC_KEY`、`DPA_PROOF_ENCRYPTION_PUBLIC_KEY` 代替配置文件。先执行 `cargo run --locked -- --init-tls loopback.cer`，再执行 `cargo run --locked`。开发身份清理用 `cargo run --locked -- --remove-tls`，另行移除导出的文件和已登记的信任。
 

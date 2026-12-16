@@ -28,14 +28,17 @@ use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 
+use device_proof_agent::diagnostics as log;
 use device_proof_agent::envelope::{SealedProof, recipient_hash};
 use device_proof_agent::updates::{UpdateConfig, UpdateManager};
 use device_proof_agent::{ChallengeAction, DeviceAgent, ProofError, SignedChallenge};
 use platform::PlatformStore;
 
 mod broker;
+mod deployment;
 mod installation;
 mod native;
+mod pairing;
 mod platform;
 #[cfg(windows)]
 mod service;
@@ -179,14 +182,71 @@ struct ProveRequest {
     challenge: SignedChallenge,
 }
 
+fn initialize_diagnostics() {
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::geteuid() } == 0 {
+        log::initialize(std::path::Path::new("/Library/Logs/DeviceProofAgent"));
+    }
+    #[cfg(windows)]
+    if let Ok(executable) = env::current_exe() {
+        if let Some(directory) = executable.parent() {
+            log::initialize(&directory.join("Logs"));
+        }
+    }
+}
+
+// Keep installer messages on the same retention schedule as the service. The
+// installer can select an event, but cannot supply text, a path or a log level.
+fn installer_event(name: &str) -> bool {
+    match name {
+        "begin" => log::ok("install", "started"),
+        "registered" => log::ok("install", "service_registered"),
+        "complete" => log::ok("install", "completed"),
+        "pending_authorization" => log::ok("install", "awaiting_authorization"),
+        "configure" => log::fail("install", "configuration_failed"),
+        "stop" => log::fail("install", "service_stop_failed"),
+        "files" => log::fail("install", "file_update_failed"),
+        "port" => log::fail("install", "port_check_failed"),
+        "tls" => log::fail("install", "certificate_setup_failed"),
+        "permissions" => log::fail("install", "log_permissions_failed"),
+        "register" => log::fail("install", "registration_failed"),
+        "start" => log::fail("install", "service_start_failed"),
+        "self_check" => log::fail("install", "self_check_failed"),
+        "rollback" => log::fail("install", "rollback_started"),
+        "restore" => log::fail("install", "restore_started"),
+        "cleanup" => log::fail("install", "cleanup_failed"),
+        "uninstall" => log::ok("uninstall", "started"),
+        _ => return false,
+    }
+    true
+}
+
 fn main() {
-    if let Some(profile) = option_env!("DPA_NATIVE_PROFILE") {
-        let result = if option_env!("DPA_SYSTEM_SERVICE") == Some("1") {
-            broker::entry(profile)
-        } else {
-            native::run(profile)
-        };
-        if result.is_err() {
+    initialize_diagnostics();
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--installer-event")) {
+        let mut args = env::args_os().skip(2);
+        if args.len() != 1
+            || !args
+                .next()
+                .as_deref()
+                .and_then(|s| s.to_str())
+                .is_some_and(installer_event)
+        {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if deployment::SERVICE_MODE.is_some() {
+        if broker::entry().is_err() {
+            log::fail("agent", "command_failed");
+            eprintln!("Device Proof Agent could not verify the configuration or service.");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // Only a standalone development process may supply its profile at runtime.
+    if let Ok(profile) = env::var("DPA_NATIVE_PROFILE") {
+        if native::run(&profile).is_err() {
             std::process::exit(1);
         }
         return;
@@ -197,13 +257,15 @@ fn main() {
     #[cfg(windows)]
     if Options::parse().service {
         if let Err(error) = service::dispatch() {
-            error!(%error, "Unable to connect to Windows Service Control Manager");
+            log::io_error("service.dispatch", &error);
+            error!("Unable to connect to Windows Service Control Manager");
             std::process::exit(1);
         }
         return;
     }
-    if let Err(error) = run() {
-        error!(%error, "Device Proof Agent stopped");
+    if run().is_err() {
+        log::fail("agent", "command_failed");
+        error!("Device Proof Agent stopped");
         std::process::exit(1);
     }
 }
@@ -239,16 +301,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return installation::validate_certificate(&std::fs::read(path)?);
     }
     if options.check_port {
-        std::net::TcpListener::bind(LOCAL_ADDRESS)?;
+        std::net::TcpListener::bind(LOCAL_ADDRESS)
+            .inspect_err(|err| log::io_error("https.bind", err))?;
         return Ok(());
     }
-    let config = AgentConfig::load(&options)?;
+    let config = AgentConfig::load(&options).inspect_err(|_| log::fail("config", "read_failed"))?;
     if let Some(previous) = options.check_upgrade.as_ref() {
-        installation::validate_upgrade(&config, previous)?;
+        installation::validate_upgrade(&config, previous)
+            .inspect_err(|_| log::fail("config.upgrade", "incompatible_profile"))?;
     }
-    let state = config.into_state()?;
+    let state = config
+        .into_state()
+        .inspect_err(|_| log::fail("config", "invalid_profile"))?;
+    log::ok("config", "validated");
     if let Some(path) = options.check_service {
-        return installation::verify_service(&state.allowed_origins, &path).await;
+        return installation::verify_service(&state.allowed_origins, &path)
+            .await
+            .inspect(|_| log::ok("self_check", "passed"))
+            .inspect_err(|_| log::fail("self_check", "failed"));
     }
     if options.check_config {
         info!("Device Proof Agent configuration is valid");
@@ -259,41 +329,53 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .updates
             .as_ref()
             .ok_or("configure updates before checking for releases")?;
-        let status = updater.check().await?;
-        info!(available_version = ?status.available_version, "Signed update check completed");
+        let status = updater
+            .check()
+            .await
+            .inspect_err(|_| log::fail("updates", "check_failed"))?;
+        info!("Signed update check completed");
+        log::ok("updates", "checked");
         if options.install_update {
             if let Some(version) = status.available_version {
-                updater.install(&version).await?;
+                updater
+                    .install(&version)
+                    .await
+                    .inspect_err(|_| log::fail("updates", "install_failed"))?;
+                log::ok("updates", "installer_launched");
             }
         }
         return Ok(());
     }
+    log::ok("service", "starting");
     #[cfg(windows)]
     let tls = if options.service {
         let home = std::env::current_exe()?
             .parent()
             .ok_or("missing installation path")?
             .to_owned();
-        transport::load_service(&home.join("transport"))?
+        transport::load_service(&home.join("transport"))
+            .inspect_err(|_| log::fail("tls", "load_failed"))?
     } else {
-        transport::load()?
+        transport::load().inspect_err(|_| log::fail("tls", "load_failed"))?
     };
     #[cfg(not(windows))]
-    let tls = transport::load()?;
+    let tls = transport::load().inspect_err(|_| log::fail("tls", "load_failed"))?;
     if let Some(updater) = state.updates.clone() {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
             loop {
                 interval.tick().await;
-                if let Err(error) = updater.check().await {
-                    info!(%error, "Scheduled update check could not complete");
+                if updater.check().await.is_err() {
+                    log::fail("updates", "check_failed");
+                    info!("Scheduled update check could not complete");
                 }
             }
         });
     }
     let app = router(state)?;
     let address: SocketAddr = LOCAL_ADDRESS.parse()?;
-    let listener = std::net::TcpListener::bind(address)?;
+    let listener =
+        std::net::TcpListener::bind(address).inspect_err(|err| log::io_error("https.bind", err))?;
     listener.set_nonblocking(true)?;
     let handle = axum_server::Handle::new();
     let server = axum_server::from_tcp_rustls(listener, tls)?.handle(handle.clone());
@@ -305,8 +387,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_signal().await;
         handle.graceful_shutdown(Some(Duration::from_secs(10)));
     });
-    info!(%address, "Device Proof Agent listening on HTTPS loopback");
-    server.serve(app.into_make_service()).await?;
+    log::maintain_while_serving();
+    log::ok("service", "https_running");
+    info!("Device Proof Agent listening on HTTPS loopback");
+    server
+        .serve(app.into_make_service())
+        .await
+        .inspect_err(|_| log::fail("service", "https_failed"))?;
+    log::ok("service", "stopped");
     Ok(())
 }
 
@@ -419,8 +507,14 @@ async fn prove(
             .agent
             .prove(&origin, &request.challenge, unix_time)
             .and_then(|proof| SealedProof::encrypt(&proof, &state.recipient));
+        if let Err(error) = &result {
+            log::proof_error(error);
+        }
         match &result {
-            Ok(_) => platform::record_proof_result(true),
+            Ok(_) => {
+                log::ok("proof", "encrypted");
+                platform::record_proof_result(true);
+            }
             Err(
                 ProofError::KeyStoreUnavailable
                 | ProofError::HardwareUnavailable
@@ -460,6 +554,14 @@ async fn prove(
 }
 
 async fn guard_request(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let operation = match request.uri().path() {
+        "/v1/health" => "https.health",
+        "/v1/device/capabilities" => "https.capabilities",
+        "/v1/device/prove" => "https.prove",
+        "/v1/update/status" => "https.update_status",
+        "/v1/update/check" => "https.update_check",
+        _ => "https.unknown",
+    };
     let host = request
         .headers()
         .get(HOST)
@@ -488,7 +590,10 @@ async fn guard_request(State(state): State<AppState>, request: Request, next: Ne
     if !accepted {
         return api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
+    let started = Instant::now();
     let mut response = next.run(request).await;
+    let error = (!response.status().is_success()).then_some("request_failed");
+    log::request(operation, started, error);
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -496,6 +601,7 @@ async fn guard_request(State(state): State<AppState>, request: Request, next: Ne
 }
 
 fn api_error(status: StatusCode, code: &'static str) -> Response {
+    log::fail("https", code);
     let mut response = (status, Json(json!({ "error": code }))).into_response();
     response
         .headers_mut()

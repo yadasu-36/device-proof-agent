@@ -1,5 +1,6 @@
 use std::ptr::{null, null_mut};
 
+use device_proof_agent::diagnostics as log;
 use device_proof_agent::{
     HardwareSnapshot, KeyIdentity, KeyProtection, KeyStoreError, MacAddressKind, MacAddressRecord,
 };
@@ -50,10 +51,11 @@ struct DeviceKey {
     rsa: bool,
 }
 
-fn check(status: i32) -> Result<(), KeyStoreError> {
+fn check(operation: &'static str, status: i32) -> Result<(), KeyStoreError> {
     if status == 0 {
         Ok(())
     } else {
+        log::system_error(operation, "provider_failed", status);
         Err(KeyStoreError::Unavailable)
     }
 }
@@ -63,7 +65,9 @@ fn os_version() -> Result<OSVERSIONINFOEXW, KeyStoreError> {
         dwOSVersionInfoSize: size_of::<OSVERSIONINFOEXW>() as u32,
         ..Default::default()
     };
-    check(unsafe { RtlGetVersion((&raw mut version).cast()) })?;
+    check("os.version", unsafe {
+        RtlGetVersion((&raw mut version).cast())
+    })?;
     Ok(version)
 }
 
@@ -74,11 +78,13 @@ pub fn key_protection() -> Result<KeyProtection, KeyStoreError> {
         return Ok(KeyProtection::WindowsLegacyCng);
     }
     if (version.dwMajorVersion, version.dwMinorVersion) < (6, 2) {
+        log::fail("key.provider", "unsupported_os");
         return Err(KeyStoreError::Unavailable);
     }
     let library =
         unsafe { LoadLibraryExW(w!("tbs.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if library.is_null() {
+        log::io_error("tpm.load", &std::io::Error::last_os_error());
         return Err(KeyStoreError::Unavailable);
     }
     let mut info = TPM_DEVICE_INFO::default();
@@ -92,7 +98,11 @@ pub fn key_protection() -> Result<KeyProtection, KeyStoreError> {
         FreeLibrary(library);
         result
     };
-    protection_from_tpm(status.ok_or(KeyStoreError::Unavailable)?, &info)
+    let status = status.ok_or_else(|| {
+        log::fail("tpm", "query_unavailable");
+        KeyStoreError::Unavailable
+    })?;
+    protection_from_tpm(status, &info)
 }
 
 fn protection_from_tpm(
@@ -102,12 +112,15 @@ fn protection_from_tpm(
     // Only an explicit absence permits software storage. A failed query must not
     // silently switch a TPM-backed device to a different signing identity.
     if status == TBS_E_TPM_NOT_FOUND as u32 {
+        log::ok("tpm", "absent_using_cng");
         return Ok(KeyProtection::WindowsLegacyCng);
     }
-    if status != TBS_SUCCESS
-        || info.tpmVersion != TPM_VERSION_20
-        || info.tpmInterfaceType == TPM_IFTYPE_EMULATOR
-    {
+    if status != TBS_SUCCESS {
+        log::system_error("tpm", "query_failed", status as i32);
+        return Err(KeyStoreError::Unavailable);
+    }
+    if info.tpmVersion != TPM_VERSION_20 || info.tpmInterfaceType == TPM_IFTYPE_EMULATOR {
+        log::fail("tpm", "unsupported_device");
         return Err(KeyStoreError::Unavailable);
     }
     Ok(KeyProtection::WindowsTpm2)
@@ -130,57 +143,76 @@ fn open_key(create: bool) -> Result<DeviceKey, KeyStoreError> {
     };
     let rsa;
     unsafe {
-        check(NCryptOpenStorageProvider(&mut provider.0, provider_name, 0))?;
+        check(
+            "cng.provider_open",
+            NCryptOpenStorageProvider(&mut provider.0, provider_name, 0),
+        )?;
         let status = NCryptOpenKey(provider.0, &mut key.0, name, 0, NCRYPT_SILENT_FLAG);
         if status == NTE_BAD_KEYSET && create {
             let use_rsa = !software_key && os_version()?.dwMajorVersion == 6;
-            check(NCryptCreatePersistedKey(
-                provider.0,
-                &mut key.0,
-                if use_rsa {
-                    NCRYPT_RSA_ALGORITHM
-                } else {
-                    NCRYPT_ECDSA_P256_ALGORITHM
-                },
-                name,
-                0,
-                0,
-            ))?;
-            if use_rsa {
-                check(NCryptSetProperty(
-                    key.0,
-                    NCRYPT_LENGTH_PROPERTY,
-                    2048u32.to_le_bytes().as_ptr(),
-                    4,
+            check(
+                "cng.key_create",
+                NCryptCreatePersistedKey(
+                    provider.0,
+                    &mut key.0,
+                    if use_rsa {
+                        NCRYPT_RSA_ALGORITHM
+                    } else {
+                        NCRYPT_ECDSA_P256_ALGORITHM
+                    },
+                    name,
                     0,
-                ))?;
+                    0,
+                ),
+            )?;
+            if use_rsa {
+                check(
+                    "cng.key_length",
+                    NCryptSetProperty(
+                        key.0,
+                        NCRYPT_LENGTH_PROPERTY,
+                        2048u32.to_le_bytes().as_ptr(),
+                        4,
+                        0,
+                    ),
+                )?;
             }
-            check(NCryptFinalizeKey(key.0, NCRYPT_SILENT_FLAG))?;
+            check(
+                "cng.key_finalize",
+                NCryptFinalizeKey(key.0, NCRYPT_SILENT_FLAG),
+            )?;
         } else {
-            check(status)?;
+            check("cng.key_open", status)?;
         }
         let mut export_policy = [0u8; 4];
         let mut length = 0;
-        check(NCryptGetProperty(
-            key.0,
-            NCRYPT_EXPORT_POLICY_PROPERTY,
-            export_policy.as_mut_ptr(),
-            4,
-            &mut length,
-            0,
-        ))?;
+        check(
+            "cng.export_policy",
+            NCryptGetProperty(
+                key.0,
+                NCRYPT_EXPORT_POLICY_PROPERTY,
+                export_policy.as_mut_ptr(),
+                4,
+                &mut length,
+                0,
+            ),
+        )?;
         if length != 4 || u32::from_le_bytes(export_policy) != 0 {
+            log::fail("cng.export_policy", "invalid_policy");
             return Err(KeyStoreError::Unavailable);
         }
         let mut group = [0u16; 32];
-        check(NCryptGetProperty(
-            key.0,
-            NCRYPT_ALGORITHM_GROUP_PROPERTY,
-            group.as_mut_ptr().cast(),
-            size_of_val(&group) as u32,
-            &mut length,
-            0,
-        ))?;
+        check(
+            "cng.algorithm",
+            NCryptGetProperty(
+                key.0,
+                NCRYPT_ALGORITHM_GROUP_PROPERTY,
+                group.as_mut_ptr().cast(),
+                size_of_val(&group) as u32,
+                &mut length,
+                0,
+            ),
+        )?;
         let kind = String::from_utf16_lossy(
             &group[..group
                 .iter()
@@ -205,7 +237,7 @@ pub fn identity(create: bool) -> Result<KeyIdentity, KeyStoreError> {
     let device = open_key(create)?;
     let mut blob = [0u8; 283];
     let mut length = 0;
-    check(unsafe {
+    check("cng.public_key_export", unsafe {
         NCryptExportKey(
             device.key.0,
             0,
@@ -264,7 +296,7 @@ pub fn sign(message: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
     };
     let flags = if device.rsa { NCRYPT_PAD_PKCS1_FLAG } else { 0 };
     let mut length = 0;
-    check(unsafe {
+    check("cng.sign", unsafe {
         NCryptSignHash(
             device.key.0,
             if device.rsa {
@@ -292,7 +324,9 @@ pub fn sign(message: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
 
 fn permanent_adapters() -> Result<Vec<MacAddressRecord>, KeyStoreError> {
     let mut table = null_mut();
-    if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
+    let status = unsafe { GetIfTable2(&mut table) };
+    if status != 0 || table.is_null() {
+        log::system_error("hardware.adapters", "query_failed", status as i32);
         return Err(KeyStoreError::Unavailable);
     }
     let rows = unsafe {
@@ -328,14 +362,19 @@ fn permanent_adapters() -> Result<Vec<MacAddressRecord>, KeyStoreError> {
 pub fn hardware() -> Result<HardwareSnapshot, KeyStoreError> {
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, null_mut(), 0) };
     if !(8..=4_194_304).contains(&size) {
+        log::fail("smbios", "invalid_size");
         return Err(KeyStoreError::Unavailable);
     }
     let mut firmware = vec![0; size as usize];
     if unsafe { GetSystemFirmwareTable(RSMB, 0, firmware.as_mut_ptr(), size) } != size {
+        log::fail("smbios", "read_failed");
         return Err(KeyStoreError::Unavailable);
     }
     let (platform_uuid, serial_number) =
-        super::smbios::identifiers(&firmware).ok_or(KeyStoreError::Unavailable)?;
+        super::smbios::identifiers(&firmware).ok_or_else(|| {
+            log::fail("smbios", "missing_identifiers");
+            KeyStoreError::Unavailable
+        })?;
     Ok(HardwareSnapshot {
         platform: "windows".to_owned(),
         platform_uuid,

@@ -12,12 +12,11 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $outputDirectory = Join-Path $projectRoot 'dist'
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
-if (-not $Configuration) {
-    throw 'Supply the deployment configuration.'
+$deployment = $null
+if ($Configuration) {
+    $Configuration = (Resolve-Path -LiteralPath $Configuration).Path
+    $deployment = Get-Content -Raw -LiteralPath $Configuration -Encoding UTF8 | ConvertFrom-Json
 }
-$Configuration = (Resolve-Path -LiteralPath $Configuration).Path
-$configText = Get-Content -Raw -LiteralPath $Configuration -Encoding UTF8
-$deployment = $configText | ConvertFrom-Json
 $defines = @()
 $timestamp = @()
 if ($Release) {
@@ -40,37 +39,42 @@ if (-not $SignTool) {
         Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 if (-not $SignTool) { throw 'Install the Windows SDK signing tools before building the package.' }
+$publisherFile = Join-Path $projectRoot 'packaging/publisher.pem'
+$publisher = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($publisherFile)
 if ($CertificateThumbprint) {
     if ($CertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') { throw 'Invalid certificate thumbprint.' }
     $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$CertificateThumbprint"
 } else {
     $certificate = Get-ChildItem Cert:\CurrentUser\My |
-        Where-Object { $_.Subject -eq 'CN=Device Proof Agent Self-Signed' -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(30) } |
+        Where-Object { $_.HasPrivateKey -and $_.GetPublicKeyString() -eq $publisher.GetPublicKeyString() } |
         Sort-Object NotAfter -Descending | Select-Object -First 1
-    if (-not $certificate) {
-        $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Device Proof Agent Self-Signed' `
-            -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 `
-            -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddYears(5)
-    }
 }
-if (-not $certificate.HasPrivateKey) { throw 'The signing identity must contain its private key in the Windows certificate store.' }
+if (-not $certificate -or -not $certificate.HasPrivateKey -or $certificate.NotAfter -lt (Get-Date)) {
+    throw 'Restore the fixed publisher in the Windows certificate store or build on the authorized signing Mac.'
+}
+if ($certificate.GetPublicKeyString() -ne $publisher.GetPublicKeyString()) {
+    throw 'The signing identity does not match the pinned publisher public key.'
+}
 Push-Location $projectRoot
 $previousProfile = $env:DPA_NATIVE_PROFILE
 $previousService = $env:DPA_SYSTEM_SERVICE
 try {
     $env:DPA_NATIVE_PROFILE = $null
     $env:DPA_SYSTEM_SERVICE = $null
-    if ($deployment.extensionIds -or $deployment.window) {
-        $env:DPA_NATIVE_PROFILE = $configText
-        $env:DPA_SYSTEM_SERVICE = '1'
-        $defines += '/DNATIVE_MESSAGING'
-        $bundle = Split-Path -Parent $Configuration
-        if ($deployment.window) {
-            $defines += '/DVERIFY_WINDOW'
-        } elseif (Test-Path -LiteralPath (Join-Path $bundle 'extension.zip') -PathType Leaf) {
-            $defines += "/DBROWSER_BUNDLE=$bundle"
-        } elseif ($Release) {
-            throw 'Generate the companion extension and native.json together with browser/build.py.'
+    if (-not $Configuration -or $deployment.window) {
+        $env:DPA_SYSTEM_SERVICE = 'window'
+        $defines += @('/DNATIVE_MESSAGING', '/DVERIFY_WINDOW')
+    } else {
+        $defines += "/DCONFIG_FILE=$Configuration"
+        if ($deployment.extensionIds) {
+            $env:DPA_SYSTEM_SERVICE = 'extension'
+            $defines += '/DNATIVE_MESSAGING'
+            $bundle = Split-Path -Parent $Configuration
+            if (Test-Path -LiteralPath (Join-Path $bundle 'extension.zip') -PathType Leaf) {
+                $defines += "/DBROWSER_BUNDLE=$bundle"
+            } elseif ($Release) {
+                throw 'Generate the companion extension and native.json together with browser/build.py.'
+            }
         }
     }
     $cpu = if ($Architecture -eq 'x86') { 'i686' } else { 'x86_64' }
@@ -78,8 +82,10 @@ try {
     & cargo +nightly build -Z build-std=std,panic_abort --locked --release --target $target
     if ($LASTEXITCODE -ne 0) { throw 'The Windows Rust build failed.' }
     $binary = Join-Path $projectRoot "target/$target/release/device-proof-agent.exe"
-    $check = Start-Process -FilePath $binary -ArgumentList "--config `"$Configuration`" --check-config" -Wait -PassThru
-    if ($check.ExitCode -ne 0) { throw 'Configuration verification failed.' }
+    if ($Configuration) {
+        $check = Start-Process -FilePath $binary -ArgumentList "--config `"$Configuration`" --check-config" -Wait -PassThru
+        if ($check.ExitCode -ne 0) { throw 'Configuration verification failed.' }
+    }
     & $SignTool sign /fd SHA256 @timestamp /sha1 $certificate.Thumbprint /s My $binary
     if ($LASTEXITCODE -ne 0) { throw 'Executable signing failed.' }
     if ($Release) {
@@ -90,7 +96,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read package metadata.' }
     $version = ($metadata.packages | Where-Object name -eq 'device-proof-agent').version
     $installer = Join-Path $outputDirectory "DeviceProofAgent-$version-windows-$Architecture.exe"
-    & $MakeNsis @defines "/DAPP_VERSION=$version" "/DAPP_ARCH=$Architecture" "/DAGENT_BINARY=$binary" "/DCONFIG_FILE=$Configuration" `
+    & $MakeNsis @defines "/DAPP_VERSION=$version" "/DAPP_ARCH=$Architecture" "/DAGENT_BINARY=$binary" `
         "/DOUTPUT_FILE=$installer" "/DSIGNTOOL=$SignTool" "/DSIGNING_THUMBPRINT=$($certificate.Thumbprint)" `
         (Join-Path $PSScriptRoot 'installer.nsi')
     if ($LASTEXITCODE -ne 0) { throw 'NSIS packaging failed.' }

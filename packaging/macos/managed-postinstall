@@ -1,0 +1,202 @@
+#!/bin/bash
+set -euo pipefail
+
+home="/Library/Application Support/Device Proof Agent"
+program="$home/bin/device-proof-agent"
+config="$home/config.json"
+backup="$home/previous"
+registration="$home/bin/org.deviceproof.agent.json"
+plist="/Library/LaunchDaemons/org.deviceproof.agent.plist"
+service=system/org.deviceproof.agent
+directories=("/Library/Google/Chrome/NativeMessagingHosts" "/Library/Microsoft/Edge/NativeMessagingHosts")
+stopped=0
+window=0
+if [[ -f "$(dirname "$0")/window-service" ]]; then
+    window=1
+fi
+changed=()
+
+install_stage=files
+install_event() {
+    "$program" --installer-event "$1" || true
+}
+
+clear_window_backup() {
+    # Only names created by this installer. Preserve unrelated files and the live identity.
+    local item
+    for item in device-proof-agent config.json config.defaults.json daemon.plist active \
+        loopback.cer installed-trust.cer registration.json host-0.json host-1.json \
+        extension.crx extension.zip updates.xml; do
+        rm -f "$backup/$item" || return 1
+    done
+    rmdir "$backup" 2>/dev/null || true
+}
+
+rollback() {
+    trap - ERR
+    set +e
+    install_event "$install_stage"
+    install_event rollback
+    if [[ "$window" == 1 ]]; then rm -f "$home/config.new.json"; fi
+    if [[ "$stopped" == 1 ]]; then
+        /bin/launchctl bootout "$service" 2>/dev/null
+    fi
+    for index in "${changed[@]:-}"; do
+        [[ -n "$index" ]] || continue
+        target="${directories[$index]}/org.deviceproof.agent.json"
+        if [[ -f "$backup/host-$index.json" ]]; then
+            /usr/bin/install -o root -g wheel -m 644 "$backup/host-$index.json" "$target"
+        else
+            rm -f "$target"
+        fi
+    done
+    rm -f "$registration"
+    for item in extension.crx extension.zip updates.xml; do
+        if [[ -f "$backup/device-proof-agent" && -f "$backup/$item" ]]; then
+            cp -p "$backup/$item" "$home/Browser/$item"
+        else
+            rm -f "$home/Browser/$item"
+        fi
+    done
+    rmdir "$home/Browser" 2>/dev/null || true
+    if [[ -f "$backup/device-proof-agent" ]]; then
+        cp -p "$backup/device-proof-agent" "$program" || exit 1
+        for item in config.json config.defaults.json; do
+            if [[ -f "$backup/$item" ]]; then
+                cp -p "$backup/$item" "$home/$item"
+            else
+                rm -f "$home/$item"
+            fi
+        done
+        [[ ! -f "$backup/registration.json" ]] || cp -p "$backup/registration.json" "$registration"
+        if [[ -f "$backup/daemon.plist" ]]; then
+            cp -p "$backup/daemon.plist" "$plist"
+        else
+            rm -f "$plist"
+        fi
+        if [[ "$stopped" == 1 && -f "$backup/active" ]]; then
+            /bin/launchctl enable "$service"
+            /bin/launchctl bootstrap system "$plist" || exit 1
+            if [[ ! -f "$config" ]]; then
+                echo "Previous service is awaiting configuration." >&2
+            elif [[ -f "$backup/registration.json" ]] || /usr/bin/plutil -extract window json -o - "$config" >/dev/null 2>&1; then
+                sleep 2
+                "$program" --check-running || echo "Previous service needs inspection." >&2
+            else
+                origin=$(/usr/bin/plutil -extract allowedOrigins.0 raw -o - "$config")
+                /usr/bin/curl --noproxy '*' --retry 4 --retry-connrefused --max-time 4 -fsS -H "Origin: $origin" https://127.0.0.1:47321/v1/health >/dev/null || echo "Previous service needs inspection." >&2
+            fi
+        fi
+    else
+        rm -f "$program" "$plist" "$home/config.defaults.json" "$home/config.empty.json" "$home/LICENSE" "$home/Uninstall Device Proof Agent.command"
+        if [[ "$window" == 1 && -f "$backup/config.json" ]]; then
+            cp -p "$backup/config.json" "$config" || exit 1
+        else
+            rm -f "$config"
+        fi
+        [[ ! -x "$home/Browser/external.sh" ]] || "$home/Browser/external.sh" uninstall
+    fi
+    echo "Setup did not complete. Check service, site configuration and browser registration." >&2
+    exit 1
+}
+
+trap rollback ERR
+chown root:wheel "$home" "$home/bin" "$program" "$plist"
+chmod 755 "$home" "$home/bin" "$program"
+chmod 644 "$plist"
+log_dir=/Library/Logs/DeviceProofAgent
+[[ ! -L "$log_dir" ]] || rollback
+/usr/bin/install -d -o root -g wheel -m 750 "$log_dir"
+chmod 750 "$log_dir"
+install_event begin
+install_stage=configure
+if [[ "$window" == 1 ]]; then
+    "$program" --prepare-window-config
+    if [[ -f "$backup/config.defaults.json" ]]; then
+        "$program" --config "$home/config.new.json" --check-config --check-upgrade "$backup/config.defaults.json"
+    fi
+else
+    args=(--config "$home/config.defaults.json" --check-config)
+    [[ ! -f "$config" ]] || args+=(--check-upgrade "$config")
+    "$program" "${args[@]}"
+    chown root:wheel "$home/config.defaults.json"
+    chmod 644 "$home/config.defaults.json"
+    /usr/bin/install -o root -g wheel -m 644 "$home/config.defaults.json" "$config"
+fi
+install_stage=register
+if [[ "$window" == 0 ]]; then
+    "$program" --write-registration
+fi
+for index in 0 1; do
+    directory="${directories[$index]}"
+    if [[ "$window" == 1 && ! -f "$backup/registration.json" ]]; then continue; fi
+    for part in "${directory%/*/*}" "${directory%/*}" "$directory"; do
+        [[ ! -L "$part" ]] || rollback
+        [[ -d "$part" ]] || /usr/bin/install -d -o root -g wheel -m 755 "$part"
+        [[ -O "$part" && $((8#$(/usr/bin/stat -f '%Lp' "$part") & 022)) -eq 0 ]] || rollback
+    done
+    target="$directory/org.deviceproof.agent.json"
+    [[ ! -L "$target" ]] || rollback
+    rm -f "$backup/host-$index.json"
+    if [[ -e "$target" ]]; then
+        [[ -O "$target" ]] && cmp -s "$target" "$backup/registration.json" || rollback
+        cp -p "$target" "$backup/host-$index.json"
+    fi
+done
+install_stage=stop
+if /bin/launchctl print "$service" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$service"
+fi
+stopped=1
+install_stage=configure
+if [[ "$window" == 1 ]]; then
+    /bin/mv -f "$home/config.new.json" "$config"
+    "$program" --check-native
+fi
+install_stage=register
+/bin/launchctl enable "$service"
+install_stage=start
+/bin/launchctl bootstrap system "$plist"
+install_event registered
+install_stage=self_check
+for attempt in {1..15}; do
+    if "$program" --check-running; then break; fi
+    sleep 1
+done
+"$program" --check-running
+install_stage=cleanup
+if [[ "$window" == 1 ]]; then
+    rm -f "$home/config.defaults.json" "$home/config.empty.json"
+    # Retire only registrations created by the previous install, after startup succeeds.
+    for index in 0 1; do
+        target="${directories[$index]}/org.deviceproof.agent.json"
+        if [[ -f "$backup/registration.json" && -f "$backup/host-$index.json" ]] && cmp -s "$target" "$backup/registration.json"; then
+            changed+=("$index")
+            rm -f "$target"
+        fi
+    done
+    [[ ! -x "$home/Browser/external.sh" ]] || "$home/Browser/external.sh" uninstall
+    rm -f "$registration" "$home/Browser/extension.crx" "$home/Browser/extension.zip" "$home/Browser/updates.xml"
+    rmdir "$home/Browser" 2>/dev/null || true
+    # Once committed, a cleanup failure must not attempt a partial rollback.
+    trap - ERR
+    if ! clear_window_backup; then
+        install_event cleanup
+        echo "Could not remove all previous installer files." >&2
+    fi
+    install_event complete
+    exit 0
+fi
+install_stage=register
+for index in 0 1; do
+    target="${directories[$index]}/org.deviceproof.agent.json"
+    changed+=("$index")
+    /usr/bin/install -o root -g wheel -m 644 "$registration" "$target"
+    cmp "$registration" "$target"
+done
+if [[ -f "$home/Browser/extension.crx" ]]; then
+    [[ -s "$home/Browser/updates.xml" && -s "$home/Browser/extension.crx" ]] || rollback
+elif [[ -x "$home/Browser/external.sh" ]]; then
+    "$home/Browser/external.sh" install
+fi
+install_event complete

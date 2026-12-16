@@ -1,6 +1,7 @@
 use std::ffi::{CString, c_char};
 use std::ptr;
 
+use device_proof_agent::diagnostics as log;
 use device_proof_agent::{HardwareSnapshot, KeyIdentity, KeyProtection, KeyStoreError};
 use zeroize::Zeroizing;
 
@@ -26,16 +27,22 @@ fn new_key() -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
     let mut wrapped = Zeroizing::new(vec![0; 4096]);
     let size = unsafe { dpa_create_key(wrapped.as_mut_ptr(), wrapped.len()) };
     if size == 0 || size > wrapped.len() {
+        log::fail("secure_enclave", "create_failed");
         return Err(KeyStoreError::Unavailable);
     }
     wrapped.truncate(size);
     Ok(wrapped)
 }
 
+fn keychain_error(code: &'static str) -> KeyStoreError {
+    log::fail("keychain", code);
+    KeyStoreError::Unavailable
+}
+
 fn load_key(create: bool) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
     // The standalone development window has its own signing identity and must
     // not prompt for access to a key owned by a different development binary.
-    let service = if option_env!("DPA_SYSTEM_SERVICE") != Some("1")
+    let service = if crate::deployment::SERVICE_MODE.is_none()
         && std::env::args_os().nth(1).as_deref()
             == Some(std::ffi::OsStr::new("--development-window"))
     {
@@ -44,19 +51,20 @@ fn load_key(create: bool) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
         "org.deviceproof.agent.signing"
     };
     let entry = crate::transport::credential_for(service, "enclave-v1")
-        .map_err(|_| KeyStoreError::Unavailable)?;
+        .map_err(|_| keychain_error("open_failed"))?;
     match entry.get_secret() {
         Ok(wrapped) => Ok(Zeroizing::new(wrapped)),
         Err(keyring::Error::NoEntry) if create => {
             entry
                 .set_secret(&new_key()?)
-                .map_err(|_| KeyStoreError::Unavailable)?;
+                .map_err(|_| keychain_error("write_failed"))?;
             entry
                 .get_secret()
                 .map(Zeroizing::new)
-                .map_err(|_| KeyStoreError::Unavailable)
+                .map_err(|_| keychain_error("reread_failed"))
         }
-        Err(_) => Err(KeyStoreError::Unavailable),
+        Err(keyring::Error::NoEntry) => Err(keychain_error("missing")),
+        Err(_) => Err(keychain_error("read_failed")),
     }
 }
 
@@ -77,7 +85,17 @@ fn use_key(wrapped: &[u8], message: Option<&[u8]>) -> Result<Vec<u8>, KeyStoreEr
         .get(..size)
         .filter(|bytes| !bytes.is_empty())
         .map(<[u8]>::to_vec)
-        .ok_or(KeyStoreError::Unavailable)
+        .ok_or_else(|| {
+            log::fail(
+                "secure_enclave",
+                if message.is_some() {
+                    "sign_failed"
+                } else {
+                    "open_failed"
+                },
+            );
+            KeyStoreError::Unavailable
+        })
 }
 
 pub fn identity(create: bool) -> Result<KeyIdentity, KeyStoreError> {
@@ -92,8 +110,14 @@ pub fn sign(message: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
 pub fn hardware() -> Result<HardwareSnapshot, KeyStoreError> {
     let mut bytes = Zeroizing::new(vec![0; 32 * 1024]);
     let size = unsafe { dpa_snapshot(bytes.as_mut_ptr(), bytes.len()) };
-    let document = bytes.get(..size).ok_or(KeyStoreError::Unavailable)?;
-    serde_json::from_slice(document).map_err(|_| KeyStoreError::Unavailable)
+    if size == 0 || size > bytes.len() {
+        log::fail("iokit", "snapshot_failed");
+        return Err(KeyStoreError::Unavailable);
+    }
+    serde_json::from_slice(&bytes[..size]).map_err(|_| {
+        log::fail("iokit", "invalid_snapshot");
+        KeyStoreError::Unavailable
+    })
 }
 
 pub fn confirm(message: &str, seconds: u32) -> Result<(), KeyStoreError> {

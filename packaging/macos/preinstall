@@ -2,25 +2,61 @@
 set -euo pipefail
 
 target_volume="${3:-/}"
+[[ "$target_volume" == / ]] || { echo "Install on the active startup volume." >&2; exit 1; }
 install_dir="${target_volume%/}/Library/Application Support/Device Proof Agent"
 daemon_plist="${target_volume%/}/Library/LaunchDaemons/org.deviceproof.agent.plist"
-for item in "$install_dir" "$install_dir/bin" "$install_dir/previous" "$install_dir/config.json" "$install_dir/bin/device-proof-agent" "$daemon_plist"; do
-    if [[ -L "$item" || ( -e "$item" && ! -O "$item" ) ]]; then
+helper="/Applications/Device Proof Agent Setup.app"
+window=0
+if [[ -f "$(dirname "$0")/window-service" ]]; then
+    window=1
+fi
+browser_files=(extension.crx extension.zip updates.xml)
+for item in "$install_dir/Browser/"{extension.crx,extension.zip,updates.xml} \
+    "$install_dir" "$install_dir/Browser" "$install_dir/Browser/external.sh" "$install_dir/Browser/chrome.owned" "$install_dir/Browser/edge.owned" "$install_dir/bin" "$install_dir/previous" "$install_dir/config.json" "$install_dir/bin/device-proof-agent" "$daemon_plist" "$helper" "$install_dir/loopback.cer" "$install_dir/installed-trust.cer" "$install_dir/config.defaults.json" /Library/Logs/DeviceProofAgent; do
+    if [[ -L "$item" ]] || { [[ -e "$item" ]] && [[ ! -O "$item" || $((8#$(/usr/bin/stat -f '%Lp' "$item") & 022)) -ne 0 ]]; }; then
         echo "Invalid installation path or owner." >&2
         exit 1
     fi
 done
+if [[ -e "$install_dir/previous-trust.cer" ]]; then
+    echo "Resolve the previous certificate rotation before upgrading." >&2
+    exit 1
+fi
+if [[ "$window" == 1 && ( -e "$install_dir/config.new.json" || -L "$install_dir/config.new.json" ) ]]; then
+    echo "An unfinished configuration update was found." >&2
+    exit 1
+fi
 if [[ -d "$install_dir/previous" ]]; then
     rm -f "$install_dir/previous/device-proof-agent" "$install_dir/previous/daemon.plist" "$install_dir/previous/config.json" "$install_dir/previous/active"
 fi
+if [[ -f "$install_dir/config.json" ]]; then
+    mkdir -p -m 700 "$install_dir/previous"
+    cp -p "$install_dir/config.json" "$install_dir/previous/config.json"
+fi
 if [[ -f "$install_dir/bin/device-proof-agent" ]]; then
     mkdir -p -m 700 "$install_dir/previous"
+    for item in "${browser_files[@]}"; do
+        rm -f "$install_dir/previous/$item"
+        if [[ -f "$install_dir/Browser/$item" ]]; then
+            cp -p "$install_dir/Browser/$item" "$install_dir/previous/$item"
+        fi
+    done
+    rm -f "$install_dir/previous/registration.json"
+    if [[ -f "$install_dir/bin/org.deviceproof.agent.json" ]]; then
+        cp -p "$install_dir/bin/org.deviceproof.agent.json" "$install_dir/previous/registration.json"
+    fi
     cp -p "$install_dir/bin/device-proof-agent" "$install_dir/previous/device-proof-agent"
+    for item in config.defaults.json loopback.cer installed-trust.cer; do
+        rm -f "$install_dir/previous/$item"
+        if [[ -f "$install_dir/$item" ]]; then
+            cp -p "$install_dir/$item" "$install_dir/previous/$item"
+        fi
+    done
+    if [[ "$window" == 0 && -d "$helper" ]]; then
+        /usr/bin/ditto "$helper" "$install_dir/previous/Setup.app"
+    fi
     if [[ -f "$daemon_plist" ]]; then
         cp -p "$daemon_plist" "$install_dir/previous/daemon.plist"
-    fi
-    if [[ -f "$install_dir/config.json" ]]; then
-        cp -p "$install_dir/config.json" "$install_dir/previous/config.json"
     fi
     if [[ "$target_volume" == / ]] && /bin/launchctl print system/org.deviceproof.agent >/dev/null 2>&1; then
         touch "$install_dir/previous/active"

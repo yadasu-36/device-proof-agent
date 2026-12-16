@@ -4,15 +4,16 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use device_proof_agent::diagnostics as log;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::RequestWindow;
 use crate::native::{Host, MAX_FRAME, Request};
 use crate::platform::PlatformStore;
+use crate::{RequestWindow, deployment};
 
 #[cfg(windows)]
 #[path = "broker_windows.rs"]
@@ -38,9 +39,11 @@ impl Server {
     fn reply(&self, request: Request) -> Value {
         let id = request.id;
         let Ok(_guard) = self.signing.try_lock() else {
+            log::fail("request", "signer_busy");
             return json!({"id":id, "error":"busy"});
         };
         if !self.window.lock().is_ok_and(|mut window| window.accept()) {
+            log::fail("request", "rate_limited");
             return json!({"id":id, "error":"busy"});
         }
         match self.host.handle(request) {
@@ -67,6 +70,7 @@ async fn process(
     let mut fingerprint = [0; 32];
     stream.read_exact(&mut fingerprint).await?;
     if fingerprint != server.profile_hash {
+        log::fail("ipc", "configuration_mismatch");
         return Err(io::ErrorKind::InvalidData.into());
     }
     let request: Request = serde_json::from_slice(&read_frame(&mut stream, MAX_FRAME).await?)?;
@@ -74,6 +78,7 @@ async fn process(
     if server.host.window.is_some()
         && !matches!(request.operation.as_str(), "health" | "capabilities")
     {
+        log::fail("ipc", "operation_denied");
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let data = tokio::task::spawn_blocking(move || server.reply(request)).await?;
@@ -85,24 +90,24 @@ async fn process(
     Ok(())
 }
 
-fn configured_server(profile: &str) -> Result<Arc<Server>, ()> {
-    Ok(Arc::new(Server {
-        host: Host::new(profile, PlatformStore)?,
+fn configured_server(profile: &str, host: Host<PlatformStore>) -> Arc<Server> {
+    Arc::new(Server {
+        host,
         profile_hash: Sha256::digest(profile).into(),
         window: Mutex::new(RequestWindow {
             started_at: Instant::now(),
             request_count: 0,
         }),
         signing: Mutex::new(()),
-    }))
+    })
 }
 
 // The standalone development binary uses the logged-in user's keys and has
 // no system socket. Installed builds dispatch only through the service entry.
 #[tokio::main]
 pub(crate) async fn development_window(profile: &str) -> Result<(), ()> {
-    let server = configured_server(profile)?;
-    if server.host.window.is_none() || option_env!("DPA_SYSTEM_SERVICE") == Some("1") {
+    let server = configured_server(profile, Host::new(profile, PlatformStore)?);
+    if server.host.window.is_none() || deployment::SERVICE_MODE.is_some() {
         return Err(());
     }
     let socket = tokio::net::TcpListener::bind(window::ADDRESS)
@@ -113,14 +118,37 @@ pub(crate) async fn development_window(profile: &str) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
+pub fn serve_installed() -> Result<(), ()> {
+    log::ok("service", "starting");
+    let profile = deployment::installed().inspect_err(|_| log::fail("config", "read_failed"))?;
+    match profile {
+        Some(profile) => {
+            let result = serve(&profile);
+            if result.is_ok() {
+                log::ok("service", "stopped");
+            } else {
+                log::fail("service", "stopped");
+            }
+            result
+        }
+        None => {
+            log::fail("config", "missing");
+            Err(())
+        }
+    }
+}
+
 #[tokio::main]
-pub async fn serve(profile: &str) -> Result<(), ()> {
-    let server = configured_server(profile)?;
-    let mut listener = local::Listener::open().map_err(|_| ())?;
+async fn serve(profile: &str) -> Result<(), ()> {
+    let host = deployment::host(profile).inspect_err(|_| log::fail("config", "invalid_profile"))?;
+    let server = configured_server(profile, host);
+    log::ok("config", "loaded");
+    let mut listener =
+        local::Listener::open().map_err(|error| log::io_error("ipc.bind", &error))?;
     let http = if server.host.window.is_some() {
         let listener = tokio::net::TcpListener::bind(window::ADDRESS)
             .await
-            .map_err(|_| ())?;
+            .map_err(|error| log::io_error("window.bind", &error))?;
         Some((listener, window::router(server.clone())))
     } else {
         None
@@ -134,20 +162,39 @@ pub async fn serve(profile: &str) -> Result<(), ()> {
     tokio::pin!(browser);
     let capacity = Arc::new(Semaphore::new(16));
     #[cfg(windows)]
-    crate::service::running().map_err(|_| ())?;
+    crate::service::running().map_err(|err| log::io_error("service.report_running", &err))?;
+    log::maintain_while_serving();
+    log::ok(
+        "service",
+        if server.host.window.is_some() {
+            "window_running"
+        } else {
+            "extension_running"
+        },
+    );
     let stop = crate::shutdown_signal();
     tokio::pin!(stop);
     loop {
         tokio::select! {
             _ = &mut stop => return Ok(()),
-            _ = &mut browser => return Err(()),
+            _ = &mut browser => {
+                log::fail("window", "listener_stopped");
+                return Err(());
+            }
             connection = listener.accept() => {
-                let stream = connection.map_err(|_| ())?;
-                let Ok(permit) = capacity.clone().try_acquire_owned() else {continue};
+                let stream = connection.map_err(|err| log::io_error("ipc.accept", &err))?;
+                let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                    log::fail("ipc", "busy");
+                    continue;
+                };
                 let service = server.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(TIME_LIMIT, process(stream, service)).await;
+                    match timeout(TIME_LIMIT, process(stream, service)).await {
+                        Err(_) => log::fail("ipc", "timeout"),
+                        Ok(Err(error)) => log::io_error("ipc.request", &error),
+                        Ok(Ok(())) => {}
+                    }
                 });
             }
         }
@@ -172,18 +219,18 @@ fn forward(profile: &str, frame: &[u8]) -> Result<Vec<u8>, ()> {
         .map_err(|_| ())?;
     runtime
         .block_on(async { timeout(TIME_LIMIT, exchange(profile, frame)).await })
-        .map_err(|_| ())?
-        .map_err(|_| ())
+        .map_err(|_| log::fail("ipc.forward", "timeout"))?
+        .map_err(|error| log::io_error("ipc.forward", &error))
 }
 
 fn check(profile: &str, host: &Host<PlatformStore>) -> Result<(), ()> {
-    // Only dynamic window profiles can lack fixed sites. This local IPC
-    // self-check requests health and capabilities without contacting a site.
-    let origin = host
-        .origins
-        .first()
-        .map(String::as_str)
-        .unwrap_or("http://localhost");
+    // A dynamic-only window profile has no pre-registered site. This IPC check
+    // never requests a proof and does not authorize any browser window.
+    let origin = match host.origins.first() {
+        Some(origin) => origin.as_str(),
+        None if host.window.is_some() => "http://localhost",
+        None => return Err(()),
+    };
     for operation in ["health", "capabilities"] {
         let frame = serde_json::to_vec(&json!({
             "id":1, "origin":origin, "operation":operation,
@@ -194,6 +241,7 @@ fn check(profile: &str, host: &Host<PlatformStore>) -> Result<(), ()> {
         let data = &reply["data"];
         if operation == "health" {
             if data["status"] != "running" || data["version"] != env!("CARGO_PKG_VERSION") {
+                log::fail("self_check", "status_or_version_mismatch");
                 return Err(());
             }
         } else if data["protocolVersion"] != 2
@@ -201,50 +249,14 @@ fn check(profile: &str, host: &Host<PlatformStore>) -> Result<(), ()> {
             || data["proofEncryption"] != "HPKE-P256-HKDF-SHA256-AES256GCM"
             || data["deviceKeyStore"] == "unavailable"
         {
-            return Err(());
-        }
-    }
-    Ok(())
-}
-
-fn check_configuration(profile: &str) -> Result<(), ()> {
-    let options = <crate::Options as clap::Parser>::try_parse().map_err(|_| ())?;
-    if !options.check_config {
-        return Err(());
-    }
-    let current: Value = serde_json::from_str(profile).map_err(|_| ())?;
-    let read = |path: &std::path::Path| -> Result<Value, ()> {
-        let data = std::fs::read(path).map_err(|_| ())?;
-        if data.len() > MAX_FRAME {
-            return Err(());
-        }
-        serde_json::from_slice(&data).map_err(|_| ())
-    };
-    if read(&options.config.ok_or(())?)? != current {
-        return Err(());
-    }
-    if let Some(previous) = options.check_upgrade {
-        let old = read(&previous)?;
-        if old
-            == json!({"allowedOrigins":[], "challengePublicKey":"", "proofEncryptionPublicKey":""})
-        {
-            return Ok(());
-        }
-        if old["challengePublicKey"] != current["challengePublicKey"]
-            || old["proofEncryptionPublicKey"] != current["proofEncryptionPublicKey"]
-            || old
-                .get("environment")
-                .is_some_and(|value| value != &current["environment"])
-            || old["allowedOrigins"]
-                .as_array()
-                .ok_or(())?
-                .iter()
-                .any(|origin| {
-                    !current["allowedOrigins"]
-                        .as_array()
-                        .is_some_and(|sites| sites.contains(origin))
-                })
-        {
+            log::fail(
+                "self_check",
+                if data["deviceKeyStore"] == "unavailable" {
+                    "key_store_unavailable"
+                } else {
+                    "capability_mismatch"
+                },
+            );
             return Err(());
         }
     }
@@ -275,21 +287,59 @@ fn write_registration(host: &Host<PlatformStore>) -> Result<(), ()> {
     Ok(())
 }
 
-pub fn entry(profile: &str) -> Result<(), ()> {
-    let host = Host::new(profile, PlatformStore)?;
-    let caller = std::env::args().nth(1).ok_or(())?;
-    match caller.as_str() {
-        "--check-native" if std::env::args().len() == 2 => return Ok(()),
-        "--config" => return check_configuration(profile),
-        "--write-registration" if host.window.is_none() => return write_registration(&host),
+pub fn entry() -> Result<(), ()> {
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next().ok_or(())?;
+    let caller = command.to_str().ok_or(())?;
+    match caller {
+        "--config" => {
+            return deployment::check_configuration()
+                .inspect(|_| log::ok("config.check", "validated"))
+                .inspect_err(|_| log::fail("config.check", "invalid_configuration"));
+        }
+        "--prepare-window-config" if args.len() == 0 => {
+            return deployment::prepare_window_config()
+                .inspect(|_| log::ok("config.prepare", "staged"))
+                .inspect_err(|_| log::fail("config.prepare", "failed"));
+        }
+        "--install-config" => {
+            let source = args.next().ok_or(())?;
+            let digest = args.next().ok_or(())?;
+            if args.next().is_some() {
+                return Err(());
+            }
+            return deployment::install_config(source.as_ref(), digest.to_str().ok_or(())?)
+                .inspect(|_| log::ok("config.import", "installed"))
+                .inspect_err(|_| log::fail("config.import", "failed"));
+        }
         #[cfg(target_os = "macos")]
         "--remove-legacy-tls" => return crate::transport::remove().map_err(|_| ()),
-        "--check-running" => return check(profile, &host),
         #[cfg(windows)]
-        "--service" => return crate::service::dispatch().map_err(|_| ()),
+        "--service" => {
+            return crate::service::dispatch()
+                .map_err(|err| log::io_error("service.dispatch", &err));
+        }
         #[cfg(target_os = "macos")]
-        "--system-agent" => return serve(profile),
-        _ if host.extensions.contains(&caller) => {}
+        "--system-agent" if args.len() == 0 => return serve_installed(),
+        _ => {}
+    }
+    let profile = deployment::installed()
+        .inspect_err(|_| log::fail("config", "read_failed"))?
+        .ok_or_else(|| log::fail("config", "missing"))?;
+    let host =
+        deployment::host(&profile).inspect_err(|_| log::fail("config", "invalid_profile"))?;
+    match caller {
+        "--check-native" if args.len() == 0 => {
+            log::ok("config.check", "validated");
+            return Ok(());
+        }
+        "--write-registration" if host.window.is_none() => return write_registration(&host),
+        "--check-running" => {
+            return check(&profile, &host)
+                .inspect(|_| log::ok("self_check", "passed"))
+                .inspect_err(|_| log::fail("self_check", "failed"));
+        }
+        _ if host.extensions.contains(caller) => {}
         _ => return Err(()),
     }
     let mut input = io::stdin().lock();
@@ -306,7 +356,7 @@ pub fn entry(profile: &str) -> Result<(), ()> {
         }
         let mut frame = vec![0; size];
         input.read_exact(&mut frame).map_err(|_| ())?;
-        let reply = forward(profile, &frame)?;
+        let reply = forward(&profile, &frame)?;
         output
             .write_all(&(reply.len() as u32).to_le_bytes())
             .map_err(|_| ())?;
@@ -344,15 +394,7 @@ mod tests {
             profile["extensionIds"] = json!(["abcdefghijklmnopabcdefghijklmnop"]);
         }
         let profile = profile.to_string();
-        Arc::new(Server {
-            host: Host::new(&profile, PlatformStore).unwrap(),
-            profile_hash: Sha256::digest(&profile).into(),
-            window: Mutex::new(RequestWindow {
-                started_at: Instant::now(),
-                request_count: 0,
-            }),
-            signing: Mutex::new(()),
-        })
+        configured_server(&profile, Host::new(&profile, PlatformStore).unwrap())
     }
 
     #[tokio::test]
@@ -476,11 +518,12 @@ mod tests {
             "environment":"test", "allowedOrigins":[],
             "challengePublicKey":export(&signer), "proofEncryptionPublicKey":export(&recipient),
             "window":{
-                "loginPaths":["/login.html"], "privateHttpPorts":[8012],
+                "loginPaths":["/login.html"], "signedIntranet":true,
                 "loginPublicKey":URL_SAFE_NO_PAD.encode(login_key.to_public_key_der().unwrap().as_bytes())
             }
         });
-        let server = configured_server(&profile.to_string()).unwrap();
+        let text = profile.to_string();
+        let server = configured_server(&text, Host::new(&text, PlatformStore).unwrap());
         let app = window::router(server);
         let post = |path: &str, body: Value| {
             let request = Request::post(path)
@@ -493,7 +536,10 @@ mod tests {
             app.clone().oneshot(request)
         };
         for site in [
+            "http://172.21.9.11",
             "http://172.21.9.11:8012",
+            "http://172.21.9.11:48099",
+            "http://192.168.3.7:8089",
             "http://localhost:4200",
             "http://127.0.0.1:8012",
             "http://[::1]:9200",

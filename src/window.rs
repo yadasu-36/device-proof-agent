@@ -9,6 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use device_proof_agent::diagnostics as log;
 use device_proof_agent::{ChallengeAction, SignedChallenge};
 use rand_core::{OsRng, TryRngCore};
 use serde::Deserialize;
@@ -74,6 +75,12 @@ fn exact(headers: &HeaderMap, name: &str, expected: &str) -> bool {
 async fn guard(request: Request, next: Next) -> Response {
     let headers = request.headers();
     let bridge = request.uri().path() == "/bridge";
+    let operation = match request.uri().path() {
+        "/v2/start" => "ncc.start",
+        "/v2/authorize" => "ncc.authorize",
+        "/v2/prove" => "ncc.prove",
+        _ => "window.request",
+    };
     let accepted = match request.uri().path() {
         "/verify" => {
             exact(headers, "sec-fetch-mode", "navigate")
@@ -93,9 +100,20 @@ async fn guard(request: Request, next: Next) -> Response {
         _ => false,
     };
     if !accepted || !exact(headers, "host", ADDRESS) || request.uri().query().is_some() {
+        log::fail(operation, "invalid_headers_or_route");
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut response = next.run(request).await;
+    if !response.status().is_success() {
+        let code = match response.status() {
+            StatusCode::FORBIDDEN => "denied",
+            StatusCode::TOO_MANY_REQUESTS => "capacity_exceeded",
+            StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+            StatusCode::PAYLOAD_TOO_LARGE => "body_too_large",
+            _ => "invalid_request",
+        };
+        log::fail(operation, code);
+    }
     // /bridge contains no controls, credentials or secrets. It checks the
     // immediate top-level sender's exact loopback origin before starting.
     let policy = if bridge {
@@ -148,6 +166,7 @@ impl Service {
             .remove(handle)
             .filter(|item| !item.expired())
             .ok_or(StatusCode::FORBIDDEN)
+            .inspect_err(|_| log::fail("ncc.context", "missing_or_expired"))
     }
 }
 
@@ -155,6 +174,7 @@ async fn start(State(service): State<Arc<Service>>, Json(input): Json<Start>) ->
     let host = &service.server.host;
     let config = host.window.as_ref().ok_or(StatusCode::FORBIDDEN)?;
     if !host.agent.accepts_origin(&input.origin) || !config.login_paths.contains(&input.path) {
+        log::fail("ncc.start", "origin_or_path_denied");
         return Err(StatusCode::FORBIDDEN);
     }
     let mut random = [0; 32];
@@ -171,11 +191,14 @@ async fn start(State(service): State<Arc<Service>>, Json(input): Json<Start>) ->
     if verify {
         // Until NCC proves ownership, do not expose health or enable signing.
         service.remember(&handle, pending)?;
+        log::ok("ncc.start", "awaiting_site_signature");
         return Ok(Json(
             json!({"handle":handle, "siteContext":context(&handle)}),
         ));
     }
-    ready(service, handle, pending).await
+    ready(service, handle, pending)
+        .await
+        .inspect(|_| log::ok("ncc.start", "ready"))
 }
 
 async fn authorize(State(service): State<Arc<Service>>, Json(input): Json<Authorize>) -> Reply {
@@ -194,7 +217,12 @@ async fn authorize(State(service): State<Arc<Service>>, Json(input): Json<Author
             &context(&input.handle),
             &input.signature,
         )
-        .map_err(|_| StatusCode::FORBIDDEN)?;
+        .map_err(|error| {
+            log::fail("ncc.authorize", "site_signature_rejected");
+            log::proof_error(&error);
+            StatusCode::FORBIDDEN
+        })?;
+    log::ok("ncc.authorize", "site_signature_valid");
     ready(service, input.handle, pending).await
 }
 
@@ -230,17 +258,29 @@ async fn complete(State(service): State<Arc<Service>>, Json(input): Json<Complet
             ChallengeAction::Login | ChallengeAction::FirstBind
         )
     {
+        log::fail("ncc.prove", "challenge_context_mismatch");
         return Err(StatusCode::FORBIDDEN);
     }
+    let started = Instant::now();
+    let operation = if claims.action == ChallengeAction::FirstBind {
+        "ncc.first_bind_proof"
+    } else {
+        "ncc.login_proof"
+    };
     let request = service.server.host.window_request(
         &pending.origin,
         &context(&input.handle),
         "prove",
         Some(input.challenge),
     );
-    tokio::task::spawn_blocking(move || Json(service.server.reply(request)))
+    let reply = tokio::task::spawn_blocking(move || service.server.reply(request))
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // The window returns HTTP 200 even for application-level errors. Only
+    // report the local proof outcome, not a decision about the account.
+    let error = reply.get("error").map(|_| "proof_failed");
+    log::request(operation, started, error);
+    Ok(Json(reply))
 }
 
 pub(super) fn router(server: Arc<Server>) -> Router {

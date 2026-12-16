@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
+pub mod diagnostics;
 pub mod envelope;
 pub mod updates;
 
@@ -355,6 +356,7 @@ pub enum ProofError {
 pub struct DeviceAgent<K> {
     allowed_origins: BTreeSet<String>,
     private_http_ports: BTreeSet<u16>,
+    signed_intranet: bool,
     protocol_version: u8,
     server_challenge_key: VerifyingKey,
     key_store: K,
@@ -367,7 +369,7 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
         server_challenge_key: VerifyingKey,
         key_store: K,
     ) -> Result<Self, ProofError> {
-        Self::configured(allowed_origins, server_challenge_key, key_store, 1, &[])
+        Self::configured(allowed_origins, server_challenge_key, key_store, 1, false)
     }
 
     pub fn new_native(
@@ -375,7 +377,7 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
         server_challenge_key: VerifyingKey,
         key_store: K,
     ) -> Result<Self, ProofError> {
-        Self::configured(allowed_origins, server_challenge_key, key_store, 2, &[])
+        Self::configured(allowed_origins, server_challenge_key, key_store, 2, false)
     }
 
     /// Only the verification window can opt in to changing intranet addresses.
@@ -386,23 +388,32 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
         server_challenge_key: VerifyingKey,
         key_store: K,
     ) -> Result<Self, ProofError> {
-        Self::configured(
-            allowed_origins,
-            server_challenge_key,
-            key_store,
-            2,
-            private_http_ports,
-        )
+        let mut agent = Self::new_native(allowed_origins, server_challenge_key, key_store)?;
+        for &port in private_http_ports {
+            if port == 0 || !agent.private_http_ports.insert(port) {
+                return Err(ProofError::OriginDenied);
+            }
+        }
+        Ok(agent)
+    }
+
+    /// A paired window must authenticate the exact intranet origin on every port.
+    /// This mode cannot be selected by a message from a web page.
+    pub fn new_signed_window(
+        allowed_origins: impl IntoIterator<Item = String>,
+        server_challenge_key: VerifyingKey,
+        key_store: K,
+    ) -> Result<Self, ProofError> {
+        Self::configured(allowed_origins, server_challenge_key, key_store, 2, true)
     }
 
     pub fn requires_site_proof(&self, origin: &str) -> bool {
         let Some(url) = http_origin(origin) else {
             return false;
         };
-        // Loopback is a local development origin and follows the browser's
-        // actual serialized port. Intranet IPs remain limited to deployment
-        // ports explicitly enabled by the profile.
+        // http_origin accepts only canonical private IPv4 or local loopback.
         loopback_host(&url)
+            || self.signed_intranet
             || (!self.private_http_ports.is_empty()
                 && self.private_http_ports.contains(&url.port().unwrap_or(80)))
     }
@@ -441,27 +452,22 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
         server_challenge_key: VerifyingKey,
         key_store: K,
         protocol_version: u8,
-        private_http_ports: &[u16],
+        signed_intranet: bool,
     ) -> Result<Self, ProofError> {
         let allowed_origins: BTreeSet<String> = allowed_origins.into_iter().collect();
-        let mut ports = BTreeSet::new();
-        for &port in private_http_ports {
-            if port == 0 || !ports.insert(port) {
-                return Err(ProofError::OriginDenied);
-            }
-        }
-        if (allowed_origins.is_empty() && ports.is_empty())
+        if (allowed_origins.is_empty() && !signed_intranet)
             || allowed_origins.iter().any(|origin| {
                 // Never let fixed registration skip the loopback site signature.
                 !valid_origin_for(protocol_version, origin)
-                    || http_origin(origin).is_some_and(|url| loopback_host(&url))
+                    || http_origin(origin).is_some_and(|url| signed_intranet || loopback_host(&url))
             })
         {
             return Err(ProofError::OriginDenied);
         }
         Ok(Self {
             allowed_origins,
-            private_http_ports: ports,
+            private_http_ports: BTreeSet::new(),
+            signed_intranet,
             protocol_version,
             server_challenge_key,
             key_store,
@@ -487,6 +493,7 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
             &challenge.claims.canonical_bytes(),
             &challenge.server_signature,
         )?;
+        diagnostics::ok("challenge.verify", "signature_valid");
         self.consume_challenge(&challenge.claims, started_at)?;
         if challenge.claims.action.requires_confirmation() {
             self.key_store
@@ -497,17 +504,39 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
         let identity = self
             .key_store
             .identity(&challenge.claims.action)
-            .map_err(|_| ProofError::KeyStoreUnavailable)?;
+            .map_err(|_| {
+                diagnostics::fail("key.identity", "open_failed");
+                ProofError::KeyStoreUnavailable
+            })?;
+        diagnostics::ok("key.identity", identity.protection.as_str());
         let device_key = DevicePublicKey::decode(&identity.public_key_spki, &identity.protection)
-            .map_err(|_| ProofError::KeyStoreUnavailable)?;
-        let hardware = self
-            .key_store
-            .hardware_snapshot()
-            .map_err(|_| ProofError::HardwareUnavailable)?;
+            .map_err(|_| {
+            diagnostics::fail("key.identity", "invalid_public_key");
+            ProofError::KeyStoreUnavailable
+        })?;
+        let hardware = self.key_store.hardware_snapshot().map_err(|_| {
+            diagnostics::fail("hardware", "collection_failed");
+            ProofError::HardwareUnavailable
+        })?;
         let signing_time = now();
         validate_claims(&challenge.claims, signing_time)?;
-        validate_hardware(&hardware, signing_time)?;
-        validate_protection(&identity.protection, &hardware)?;
+        validate_hardware(&hardware, signing_time).inspect_err(|_| {
+            let code = if hardware.platform_uuid.is_none() && hardware.serial_number.is_none() {
+                "missing_identifiers"
+            } else if !hardware
+                .mac_addresses
+                .iter()
+                .any(|a| a.address_kind == MacAddressKind::Permanent)
+            {
+                "missing_permanent_adapter"
+            } else {
+                "invalid_snapshot"
+            };
+            diagnostics::fail("hardware", code);
+        })?;
+        validate_protection(&identity.protection, &hardware)
+            .inspect_err(|_| diagnostics::fail("hardware", "provider_mismatch"))?;
+        diagnostics::ok("hardware", "validated");
         let payload = DeviceEvidence {
             challenge: challenge.claims.clone(),
             device_id: hex(&Sha256::digest(&identity.public_key_spki)),
@@ -517,13 +546,16 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
             hardware,
         };
         let message = payload.canonical_bytes();
-        let signature_bytes = self
-            .key_store
-            .sign_device_proof(&message)
-            .map_err(|_| ProofError::KeyStoreUnavailable)?;
-        device_key
-            .verify(&message, &signature_bytes)
-            .map_err(|_| ProofError::KeyStoreUnavailable)?;
+        let signature_bytes = self.key_store.sign_device_proof(&message).map_err(|_| {
+            diagnostics::fail("device.sign", "sign_failed");
+            ProofError::KeyStoreUnavailable
+        })?;
+        diagnostics::ok("device.sign", "signed");
+        device_key.verify(&message, &signature_bytes).map_err(|_| {
+            diagnostics::fail("device.verify", "invalid_signature");
+            ProofError::KeyStoreUnavailable
+        })?;
+        diagnostics::ok("device.verify", "signature_valid");
         validate_claims(&challenge.claims, now())?;
         Ok(DeviceProof {
             payload,
@@ -835,28 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn only_dynamic_windows_can_omit_fixed_origins() {
-        let key = *test_server_key().verifying_key();
-        assert!(DeviceAgent::new([], key, TestKeyStore).is_err());
-        assert!(DeviceAgent::new_native([], key, TestKeyStore).is_err());
-        assert!(DeviceAgent::new_window([], &[], key, TestKeyStore).is_err());
-        assert!(DeviceAgent::new_window([], &[0], key, TestKeyStore).is_err());
-        assert!(DeviceAgent::new_window([], &[8012, 8012], key, TestKeyStore).is_err());
-
-        let window = DeviceAgent::new_window([], &[8012, 19080], key, TestKeyStore).unwrap();
-        for site in [
-            "http://localhost:5173",
-            "http://10.0.0.1:8012",
-            "http://172.19.1.2:19080",
-        ] {
-            assert!(window.accepts_origin(site));
-            assert!(window.requires_site_proof(site));
-        }
-        assert!(!window.accepts_origin("http://10.0.0.1:8013"));
-        assert!(!window.accepts_origin("https://login.example.test"));
-    }
-
-    #[test]
     fn private_http_is_opt_in_and_site_signatures_are_window_specific() {
         let server = test_server_key();
         let fixed = ["https://login.example.test".to_owned()];
@@ -911,6 +921,54 @@ mod tests {
         }
         assert!(window.accepts_origin(&fixed[0]));
         assert!(!window.requires_site_proof(&fixed[0]));
+    }
+
+    #[test]
+    fn signed_intranet_binds_the_browser_port_without_a_deployment_list() {
+        let server = test_server_key();
+        let window =
+            DeviceAgent::new_signed_window(Vec::new(), *server.verifying_key(), TestKeyStore)
+                .unwrap();
+        let path = "/nccloud/resources/uap/rbac/login/main/index.html";
+        let context = URL_SAFE_NO_PAD.encode([17; 32]);
+        for origin in [
+            "http://192.168.20.9",
+            "http://172.22.0.4:60201",
+            "http://10.8.1.17:9443",
+        ] {
+            assert!(window.requires_site_proof(origin));
+            let message = format!("DPA-WINDOW-SITE-V1\0{origin}\0{path}\0{context}");
+            let signature: Signature = server.sign(message.as_bytes());
+            let encoded = URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes());
+            window
+                .verify_site(origin, path, &context, &encoded)
+                .unwrap();
+            let mut other = Url::parse(origin).unwrap();
+            other.set_port(Some(8111)).unwrap();
+            assert!(
+                window
+                    .verify_site(
+                        &other.origin().ascii_serialization(),
+                        path,
+                        &context,
+                        &encoded
+                    )
+                    .is_err()
+            );
+        }
+        for invalid in [
+            "http://10.1.1.1:0",
+            "http://10.1.1.1:65536",
+            "http://172.32.1.4:5000",
+            "http://192.168.1.4.example.test:9000",
+            "http://192.168.1.4:9000/login",
+            "https://unregistered.example.test",
+        ] {
+            assert!(!window.accepts_origin(invalid));
+        }
+        assert!(
+            DeviceAgent::new_native(Vec::new(), *server.verifying_key(), TestKeyStore).is_err()
+        );
     }
 
     #[test]

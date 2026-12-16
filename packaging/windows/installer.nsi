@@ -32,7 +32,10 @@ Var OldStart
 Var HadTrust
 Var Renew
 Var Installed
+Var ConfigPlaced
 Var Failure
+Var LogAgent
+Var InstallStage
 SetCompressor /SOLID lzma
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DeviceProofAgent"
 !ifdef CROSS_SIGNER
@@ -45,7 +48,10 @@ SetCompressor /SOLID lzma
 !endif
 
 !ifdef VERIFY_WINDOW
-    !define MUI_FINISHPAGE_TEXT "安全组件已安装。请返回登录页继续登录，无需安装浏览器扩展。"
+    !ifdef CONFIG_FILE
+        !error "The generic installer must not include a deployment profile."
+    !endif
+    !define MUI_FINISHPAGE_TEXT "设备验证服务已启动，内网动态验证已启用。无需另外导入配置。"
 !else ifdef BROWSER_BUNDLE
     !include "../native/extension.nsh"
     !ifdef OFFLINE_EXTENSION
@@ -92,7 +98,7 @@ Function .onInit
         Abort
     ${EndIf}
     !ifdef VERIFY_WINDOW
-        MessageBox MB_OKCANCEL|MB_ICONINFORMATION "将安装本机设备验证服务。请在原登录页输入密码，无需安装浏览器扩展。" /SD IDOK IDOK +2
+        MessageBox MB_OKCANCEL|MB_ICONINFORMATION "将安装本机设备验证服务并启用内网动态验证。升级会保留设备身份和原有 HTTPS 入口。" /SD IDOK IDOK +2
     !else ifdef OFFLINE_EXTENSION
         MessageBox MB_OKCANCEL|MB_ICONINFORMATION "将安装设备验证服务、Chrome 和 Edge 连接程序及离线安全扩展。浏览器按企业策略启用扩展。" /SD IDOK IDOK +2
     !else ifdef NATIVE_MESSAGING
@@ -109,6 +115,15 @@ FunctionEnd
     IfErrors ${LABEL}
     IntCmp $0 0 +2
         Goto ${LABEL}
+!macroend
+
+; Only invoke the payload extracted by this installer. Never pass raw errors,
+; command lines, environment data or deployment values to the log writer.
+!macro InstallEvent EVENT
+    ${If} $LogAgent != ""
+        ExecWait '"$LogAgent" --installer-event ${EVENT}' $R9
+        ClearErrors
+    ${EndIf}
 !macroend
 
 !macro ServiceState
@@ -168,45 +183,82 @@ Section "Install"
         StrCmp $Running "unknown" refuse
         StrCpy $Existing "yes"
         IfFileExists "$INSTDIR\device-proof-agent.exe" 0 refuse
-        IfFileExists "$INSTDIR\config.json" 0 refuse
+        !ifdef VERIFY_WINDOW
+            ${If} $Running == "yes"
+                IfFileExists "$INSTDIR\config.json" 0 refuse
+            ${EndIf}
+        !else
+            IfFileExists "$INSTDIR\config.json" 0 refuse
+        !endif
     ${Else}
         IfFileExists "$INSTDIR\device-proof-agent.exe" refuse
-        IfFileExists "$INSTDIR\config.json" refuse
+        !ifndef VERIFY_WINDOW
+            IfFileExists "$INSTDIR\config.json" refuse
+        !endif
     ${EndIf}
     IfFileExists "$INSTDIR\agent.old.exe" refuse
+    IfFileExists "$INSTDIR\agent.new.exe" refuse
+    IfFileExists "$INSTDIR\config.old.json" refuse
+    IfFileExists "$INSTDIR\config.new.json" refuse
     IfFileExists "$INSTDIR\previous-trust.cer" refuse
     IfFileExists "$INSTDIR\previous-transport\*.*" refuse
     IfFileExists "$INSTDIR\installed-trust.cer" 0 +2
         StrCpy $HadTrust "yes"
     SetOutPath "$INSTDIR"
+    StrCpy $Failure "Unable to prepare the service log directory."
+    ClearErrors
+    CreateDirectory "$INSTDIR\Logs"
+    IfErrors refuse
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\Logs")i.R8'
+    IntOp $R8 $R8 & 0x410
+    IntCmp $R8 0x10 +2
+        Goto refuse
+    !insertmacro RunChecked '"$SYSDIR\icacls.exe" "$INSTDIR\Logs" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /L' refuse
+    ClearErrors
     File /oname=agent.new.exe "${AGENT_BINARY}"
-    File /oname=config.new.json "${CONFIG_FILE}"
+    IfErrors failed
+    StrCpy $LogAgent "$INSTDIR\agent.new.exe"
+    !insertmacro InstallEvent begin
+    StrCpy $InstallStage configure
     StrCpy $Failure "Invalid deployment configuration or incompatible origins and public keys."
-    ${If} $Existing == "yes"
-        !insertmacro RunChecked '"$INSTDIR\agent.new.exe" --config "$INSTDIR\config.new.json" --check-config --check-upgrade "$INSTDIR\config.json"' failed
-        ${If} $Running == "yes"
-            StrCpy $Failure "Cannot stop the previous service."
-            !insertmacro RunChecked '"$SYSDIR\net.exe" stop DeviceProofAgent' failed
+    !ifdef VERIFY_WINDOW
+        !insertmacro RunChecked '"$INSTDIR\agent.new.exe" --prepare-window-config' failed
+    !else
+        File /oname=config.new.json "${CONFIG_FILE}"
+        ${If} $Existing == "yes"
+            !insertmacro RunChecked '"$INSTDIR\agent.new.exe" --config "$INSTDIR\config.new.json" --check-config --check-upgrade "$INSTDIR\config.json"' failed
+        ${Else}
+            !insertmacro RunChecked '"$INSTDIR\agent.new.exe" --config "$INSTDIR\config.new.json" --check-config' failed
         ${EndIf}
-    ${Else}
-        !insertmacro RunChecked '"$INSTDIR\agent.new.exe" --config "$INSTDIR\config.new.json" --check-config' failed
+    !endif
+    ${If} $Running == "yes"
+        StrCpy $InstallStage stop
+        StrCpy $Failure "Cannot stop the previous service."
+        !insertmacro RunChecked '"$SYSDIR\net.exe" stop DeviceProofAgent' failed
     ${EndIf}
     !ifndef NATIVE_MESSAGING
+        StrCpy $InstallStage port
         StrCpy $Failure "Port 47321 is occupied. Check for an existing installation."
         !insertmacro RunChecked '"$INSTDIR\agent.new.exe" --check-port' restore
     !endif
+    StrCpy $InstallStage files
     StrCpy $Failure "Unable to update service files."
     ClearErrors
     ${If} $Existing == "yes"
         Rename "$INSTDIR\device-proof-agent.exe" "$INSTDIR\agent.old.exe"
         IfErrors restore
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\config.json"
         Rename "$INSTDIR\config.json" "$INSTDIR\config.old.json"
         IfErrors restore
     ${EndIf}
     Rename "$INSTDIR\agent.new.exe" "$INSTDIR\device-proof-agent.exe"
     IfErrors restore
+    StrCpy $LogAgent "$INSTDIR\device-proof-agent.exe"
     Rename "$INSTDIR\config.new.json" "$INSTDIR\config.json"
     IfErrors restore
+    StrCpy $ConfigPlaced "yes"
+    StrCpy $InstallStage register
     StrCpy $Failure "Unable to register the Windows service."
     ${If} $Existing == "yes"
         !insertmacro RunChecked '"$SYSDIR\sc.exe" config DeviceProofAgent start= auto' restore
@@ -231,18 +283,27 @@ Section "Install"
         System::Call 'advapi32::CloseServiceHandle(p r2)'
         StrCpy $Installed "yes"
     ${EndIf}
+    !insertmacro InstallEvent registered
+    StrCpy $InstallStage permissions
+    StrCpy $Failure "Unable to grant the service access to its log directory."
+    !insertmacro RunChecked '"$SYSDIR\icacls.exe" "$INSTDIR\Logs" /grant:r "NT SERVICE\DeviceProofAgent:(OI)(CI)M" /L' rollback
     !ifndef NATIVE_MESSAGING
+        StrCpy $InstallStage tls
+        StrCpy $Failure "Unable to prepare the local certificate directory."
         CreateDirectory "$INSTDIR\transport"
         !insertmacro RunChecked '"$SYSDIR\icacls.exe" "$INSTDIR\transport" /grant "NT SERVICE\DeviceProofAgent:(OI)(CI)M"' rollback
     !endif
+    StrCpy $InstallStage start
     StrCpy $Failure "Unable to start the service. Check the hardware provider and local TLS credentials."
     !insertmacro RunChecked '"$SYSDIR\net.exe" start DeviceProofAgent' rollback
+    StrCpy $InstallStage self_check
     !ifdef VERIFY_WINDOW
         StrCpy $Failure "Local verification window startup failed. Check port 47322."
         !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --check-running' rollback
     !else ifdef NATIVE_MESSAGING
         StrCpy $Failure "Local service verification or browser registration failed."
         !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --check-running' rollback
+        StrCpy $InstallStage register
         !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --write-registration' rollback
         SetRegView 32
         ClearErrors
@@ -251,11 +312,15 @@ Section "Install"
         SetRegView ${REG_VIEW}
         IfErrors rollback
     !else
+    StrCpy $InstallStage tls
     StrCpy $Failure "Local certificate authorization failed. Check the computer policy or contact IT."
     !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --service-trust authorize' rollback
+    StrCpy $InstallStage self_check
     StrCpy $Failure "HTTPS, device key provider, origin or version verification failed. Check the computer policy and retry."
     !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --config "$INSTDIR\config.json" --check-service "$INSTDIR\transport\loopback.cer"' rollback
     !endif
+    StrCpy $InstallStage files
+    StrCpy $Failure "Unable to finish installing the service files."
     File /oname=LICENSE "../../LICENSE"
     ClearErrors
     WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -292,8 +357,13 @@ Section "Install"
     !endif
     Delete "$INSTDIR\agent.old.exe"
     Delete "$INSTDIR\config.old.json"
+    IfFileExists "$INSTDIR\agent.old.exe" cleanup_error
+    IfFileExists "$INSTDIR\config.old.json" cleanup_error
     Goto done
     rollback:
+        !insertmacro InstallEvent $InstallStage
+        StrCpy $InstallStage restore
+        !insertmacro InstallEvent rollback
         ExecWait '"$SYSDIR\net.exe" stop DeviceProofAgent'
         !ifdef NATIVE_MESSAGING
         ${If} $Installed == "yes"
@@ -313,6 +383,8 @@ Section "Install"
             !insertmacro RunChecked '"$SYSDIR\sc.exe" delete DeviceProofAgent' cleanup_error
         ${EndIf}
     restore:
+        !insertmacro InstallEvent $InstallStage
+        StrCpy $LogAgent ""
         ${If} $Renew == "yes"
         ${OrIf} $Installed == "yes"
             Delete "$INSTDIR\transport\loopback.dpapi"
@@ -323,17 +395,23 @@ Section "Install"
             Rename "$INSTDIR\previous-transport" "$INSTDIR\transport"
             Rename "$INSTDIR\previous-trust.cer" "$INSTDIR\installed-trust.cer"
         ${EndIf}
+        ${If} $ConfigPlaced == "yes"
+            Delete "$INSTDIR\config.json"
+        ${EndIf}
+        ${If} ${FileExists} "$INSTDIR\config.old.json"
+            ClearErrors
+            Rename "$INSTDIR\config.old.json" "$INSTDIR\config.json"
+            IfErrors cleanup_error
+        ${EndIf}
         IfFileExists "$INSTDIR\agent.old.exe" restore_binary
         StrCmp $Existing "yes" restore_start
-        Delete "$INSTDIR\config.json"
         Delete "$INSTDIR\device-proof-agent.exe"
         Goto failed
     restore_binary:
         Delete "$INSTDIR\device-proof-agent.exe"
+        ClearErrors
         Rename "$INSTDIR\agent.old.exe" "$INSTDIR\device-proof-agent.exe"
-        IfFileExists "$INSTDIR\config.old.json" 0 restore_start
-        Delete "$INSTDIR\config.json"
-        Rename "$INSTDIR\config.old.json" "$INSTDIR\config.json"
+        IfErrors cleanup_error
     restore_start:
         ${If} $OldStart == 3
             ExecWait '"$SYSDIR\sc.exe" config DeviceProofAgent start= demand'
@@ -343,20 +421,25 @@ Section "Install"
         ${If} $Running == "yes"
             !insertmacro RunChecked '"$SYSDIR\net.exe" start DeviceProofAgent' cleanup_error
             !ifdef NATIVE_MESSAGING
-            !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --write-registration' cleanup_error
+            !ifndef VERIFY_WINDOW
+                !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --write-registration' cleanup_error
+            !endif
             !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --check-running' cleanup_error
             !else
             !insertmacro RunChecked '"$INSTDIR\device-proof-agent.exe" --config "$INSTDIR\config.json" --check-service "$INSTDIR\transport\loopback.cer"' cleanup_error
             !endif
         ${EndIf}
     failed:
+        !insertmacro InstallEvent $InstallStage
         Delete "$INSTDIR\agent.new.exe"
         Delete "$INSTDIR\config.new.json"
     refuse:
         Abort "$Failure"
     cleanup_error:
+        !insertmacro InstallEvent cleanup
         Abort "Unable to complete cleanup. The existing recovery files have been preserved for an administrator."
     done:
+        !insertmacro InstallEvent complete
 SectionEnd
 
 Section "Uninstall"
@@ -371,6 +454,8 @@ Section "Uninstall"
     StrCmp $0 '${SERVICE_PATH}' 0 un_failed
     !insertmacro ServiceState
     StrCmp $Running "unknown" un_failed
+    StrCpy $LogAgent "$INSTDIR\device-proof-agent.exe"
+    !insertmacro InstallEvent uninstall
     ${If} $Running == "yes"
         !insertmacro RunChecked '"$SYSDIR\net.exe" stop DeviceProofAgent' un_failed
     ${EndIf}
@@ -398,6 +483,7 @@ Section "Uninstall"
     Delete "$INSTDIR\device-proof-agent.exe"
     Delete "$INSTDIR\config.json"
     Delete "$INSTDIR\config.old.json"
+    Delete "$INSTDIR\config.new.json"
     Delete "$INSTDIR\Uninstall.exe"
     Delete "$SMPROGRAMS\Device Proof Agent\Uninstall.lnk"
     RMDir "$SMPROGRAMS\Device Proof Agent"

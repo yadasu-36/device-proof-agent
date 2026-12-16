@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use device_proof_agent::diagnostics as log;
 use device_proof_agent::{
     ChallengeAction, ChallengeClaims, DeviceKeyStore, HardwareSnapshot, KeyIdentity, KeyProtection,
     KeyStoreError,
@@ -19,9 +20,14 @@ pub use native::{HARDWARE_SOURCE, MAC_SOURCE};
 
 pub fn key_source() -> &'static str {
     #[cfg(windows)]
-    return native::key_protection().map_or("unavailable", |protection| protection.as_str());
+    let source = match native::key_protection() {
+        Ok(protection) => protection.as_str(),
+        Err(_) => return "unavailable",
+    };
     #[cfg(target_os = "macos")]
-    native::KEY_SOURCE
+    let source = native::KEY_SOURCE;
+    log::ok("key.provider", source);
+    source
 }
 
 pub struct PlatformStore;

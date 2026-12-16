@@ -1,10 +1,10 @@
-//! Native Messaging entry point. The distribution tool embeds a public, site-specific
-//! profile in the signed executable. The browser cannot select keys or a config path.
+//! Native Messaging and window profiles. The browser cannot select keys or a config path.
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use device_proof_agent::diagnostics as log;
 use device_proof_agent::envelope::{SealedProof, recipient_hash};
 use device_proof_agent::{DeviceAgent, DeviceKeyStore, ProofError, SignedChallenge};
 use p256::ecdsa::VerifyingKey;
@@ -21,12 +21,15 @@ pub(crate) struct WindowConfig {
     pub(crate) login_public_key: Option<String>,
     #[serde(default)]
     private_http_ports: Vec<u16>,
+    #[serde(default)]
+    signed_intranet: bool,
 }
 
 impl WindowConfig {
     fn validate(&self, origins: &BTreeSet<String>) -> Result<(), ()> {
         use rsa::traits::PublicKeyParts;
-        if self.login_paths.is_empty()
+        if (self.signed_intranet && !self.private_http_ports.is_empty())
+            || self.login_paths.is_empty()
             || self.login_paths.iter().any(|path| {
                 !path.starts_with('/')
                     || path.contains("//")
@@ -44,7 +47,8 @@ impl WindowConfig {
             if rsa.n().bits() < 2048 {
                 return Err(());
             }
-        } else if !self.private_http_ports.is_empty()
+        } else if self.signed_intranet
+            || !self.private_http_ports.is_empty()
             || origins.iter().any(|origin| origin.starts_with("http://"))
         {
             return Err(());
@@ -55,6 +59,11 @@ impl WindowConfig {
 
 pub(crate) const MAX_FRAME: usize = 16 * 1024;
 
+// Review this separately from the encrypted file on a deliberate key rotation.
+// The fingerprint binds each public key to its role, independent of seal randomness.
+pub(crate) const APPROVED_PAIRING_SHA256: &str =
+    "3f4e65684ddd6a0737469f6222512045edaf1b9ed331e58082352f043d6cc773";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Profile {
@@ -63,8 +72,40 @@ struct Profile {
     #[serde(default)]
     extension_ids: Vec<String>,
     window: Option<WindowConfig>,
-    challenge_public_key: String,
-    proof_encryption_public_key: String,
+    challenge_public_key: Option<String>,
+    proof_encryption_public_key: Option<String>,
+}
+
+impl Profile {
+    fn parse(text: &str) -> Result<Self, ()> {
+        if text.len() > MAX_FRAME {
+            return Err(());
+        }
+        serde_json::from_str(text).map_err(|_| ())
+    }
+
+    fn bind_window_keys(&mut self) -> Result<(), ()> {
+        let window = self.window.as_mut().ok_or(())?;
+        let keys = crate::pairing::open(
+            include_bytes!("../packaging/window-pairing.bin"),
+            APPROVED_PAIRING_SHA256,
+        )?;
+        // Older installations include public keys. They may confirm a pin, never replace it.
+        for (provided, pinned) in [
+            (&mut self.challenge_public_key, keys.challenge_public_key),
+            (
+                &mut self.proof_encryption_public_key,
+                keys.proof_encryption_public_key,
+            ),
+            (&mut window.login_public_key, keys.login_public_key),
+        ] {
+            if provided.as_ref().is_some_and(|key| key != &pinned) {
+                return Err(());
+            }
+            *provided = Some(pinned);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -88,7 +129,23 @@ pub(crate) struct Host<K> {
 
 impl<K: DeviceKeyStore> Host<K> {
     pub(crate) fn new(profile: &str, store: K) -> Result<Self, ()> {
-        let config: Profile = serde_json::from_str(profile).map_err(|_| ())?;
+        let mut config = Profile::parse(profile)?;
+        if config.window.is_some()
+            && config.challenge_public_key.is_none()
+            && config.proof_encryption_public_key.is_none()
+        {
+            config.bind_window_keys()?;
+        }
+        Self::from_config(config, store)
+    }
+
+    pub(crate) fn paired_window(profile: &str, store: K) -> Result<Self, ()> {
+        let mut config = Profile::parse(profile)?;
+        config.bind_window_keys()?;
+        Self::from_config(config, store)
+    }
+
+    fn from_config(config: Profile, store: K) -> Result<Self, ()> {
         let mut extensions = BTreeSet::new();
         for id in config.extension_ids {
             if id.len() != 32
@@ -105,7 +162,6 @@ impl<K: DeviceKeyStore> Host<K> {
         if extensions.is_empty() != config.window.is_some()
             || origins.len() != config.allowed_origins.len()
             || config.environment.trim().is_empty()
-            || profile.len() > MAX_FRAME
         {
             return Err(());
         }
@@ -113,12 +169,15 @@ impl<K: DeviceKeyStore> Host<K> {
             let der = URL_SAFE_NO_PAD.decode(value).map_err(|_| ())?;
             VerifyingKey::from_public_key_der(&der).map_err(|_| ())
         };
-        let challenge_key = parse(&config.challenge_public_key)?;
-        let recipient = parse(&config.proof_encryption_public_key)?;
+        let challenge_key = parse(config.challenge_public_key.as_deref().ok_or(())?)?;
+        let recipient = parse(config.proof_encryption_public_key.as_deref().ok_or(())?)?;
         if recipient == challenge_key {
             return Err(());
         }
         let agent = match &config.window {
+            Some(window) if window.signed_intranet => {
+                DeviceAgent::new_signed_window(config.allowed_origins, challenge_key, store)
+            }
             Some(window) => DeviceAgent::new_window(
                 config.allowed_origins,
                 &window.private_http_ports,
@@ -139,16 +198,30 @@ impl<K: DeviceKeyStore> Host<K> {
     }
 
     pub(crate) fn handle(&self, request: Request) -> Result<Value, &'static str> {
+        let started = std::time::Instant::now();
+        let result = self.handle_request(&request);
+        // Never turn an arbitrary operation string from a client into a log field.
+        let operation = match request.operation.as_str() {
+            "health" => "health",
+            "capabilities" => "capabilities",
+            "prove" => "prove",
+            _ => "unknown_request",
+        };
+        log::request(operation, started, result.as_ref().err().copied());
+        result
+    }
+
+    fn handle_request(&self, request: &Request) -> Result<Value, &'static str> {
         if !self.agent.accepts_origin(&request.origin) {
             return Err("origin_denied");
         }
         let context = URL_SAFE_NO_PAD
-            .decode(request.device_context)
+            .decode(&request.device_context)
             .map_err(|_| "invalid_request")?;
         if context.len() != 32 {
             return Err("invalid_request");
         }
-        match (request.operation.as_str(), request.challenge) {
+        match (request.operation.as_str(), request.challenge.as_ref()) {
             ("health", None) => Ok(json!({
                 "status": "running", "version": env!("CARGO_PKG_VERSION"),
                 "transport": "native", "deviceSigningReady": platform::signing_ready()
@@ -161,18 +234,26 @@ impl<K: DeviceKeyStore> Host<K> {
             ("prove", Some(challenge)) => {
                 let nonce = URL_SAFE_NO_PAD
                     .decode(&challenge.claims.nonce)
-                    .map_err(|_| "proof_rejected")?;
-                if nonce.get(32..) != Some(&context[..])
-                    || challenge.claims.proof_key_hash != self.recipient_hash
-                {
+                    .map_err(|_| {
+                        log::fail("proof", "malformed_nonce");
+                        "proof_rejected"
+                    })?;
+                if nonce.get(32..) != Some(&context[..]) {
+                    log::fail("proof", "context_mismatch");
+                    return Err("proof_rejected");
+                }
+                if challenge.claims.proof_key_hash != self.recipient_hash {
+                    log::fail("proof", "recipient_mismatch");
                     return Err("proof_rejected");
                 }
                 let proof = self
                     .agent
-                    .prove(&request.origin, &challenge, unix_time)
-                    .and_then(|proof| SealedProof::encrypt(&proof, &self.recipient));
+                    .prove(&request.origin, challenge, unix_time)
+                    .and_then(|proof| SealedProof::encrypt(&proof, &self.recipient))
+                    .inspect_err(log::proof_error);
                 match proof {
                     Ok(sealed) => {
+                        log::ok("proof", "encrypted");
                         platform::record_proof_result(true);
                         Ok(json!(sealed))
                     }
@@ -314,6 +395,9 @@ mod tests {
 
     #[test]
     fn native_login_binds_site_port_document_and_mode_without_changing_loopback() {
+        // The binary test process never runs main or writes to the system log.
+        let logs = tempfile::tempdir().unwrap();
+        log::initialize(logs.path());
         let server = SigningKey::random(&mut OsRng);
         let recipient = p256::SecretKey::random(&mut OsRng);
         let public: VerifyingKey = recipient.public_key().into();
@@ -327,6 +411,17 @@ mod tests {
             "extensionIds":["abcdefghijklmnopabcdefghijklmnop"], "challengePublicKey":key(server.verifying_key()),
             "proofEncryptionPublicKey":key(&public)});
         let host = Host::new(&profile.to_string(), TestStore(device.clone())).unwrap();
+        let invalid = host.window_request(
+            sites[0],
+            &URL_SAFE_NO_PAD.encode([3; 32]),
+            "private-operation\nforged-entry",
+            None,
+        );
+        assert_eq!(host.handle(invalid), Err("invalid_request"));
+        log::io_error(
+            "config.open",
+            &io::Error::other("private-path/private-parameter"),
+        );
         assert!(
             DeviceAgent::new(
                 [sites[0].into()],
@@ -411,5 +506,42 @@ mod tests {
                 .is_err()
         );
         assert!(output.is_empty());
+
+        let records: String = std::fs::read_dir(logs.path())
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        for expected in [
+            "unknown_request",
+            "io_error",
+            "context_mismatch",
+            "challenge_replayed",
+            "device.sign",
+            "device.verify",
+            "encrypted",
+            "duration_ms",
+        ] {
+            assert!(records.contains(expected), "missing event {expected}");
+        }
+        for private in [
+            "fixture",
+            "00:11:22:33:44:55",
+            "private-",
+            "forged-entry",
+            "10.0.0.1",
+            "login.example.test",
+            &key(&public),
+            &key(device.verifying_key()),
+            &key(server.verifying_key()),
+            &recipient_hash(&public).unwrap(),
+            &URL_SAFE_NO_PAD.encode([3; 32]),
+            &URL_SAFE_NO_PAD.encode([3; 64]),
+            &"a".repeat(64),
+        ] {
+            assert!(
+                !records.contains(private),
+                "private input appeared in the log"
+            );
+        }
     }
 }

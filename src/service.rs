@@ -1,3 +1,4 @@
+use device_proof_agent::diagnostics as log;
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{NonNull, null_mut};
@@ -206,7 +207,9 @@ fn report(state: u32, failed: bool) -> io::Result<()> {
         status.dwServiceSpecificExitCode = 1;
     }
     if unsafe { SetServiceStatus(handle.as_ptr(), &status) } == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        log::io_error("service.set_status", &error);
+        return Err(error);
     }
     Ok(())
 }
@@ -229,13 +232,15 @@ unsafe extern "system" fn control(code: u32) {
 unsafe extern "system" fn service_main(_count: u32, _arguments: *mut *mut u16) {
     let handle = unsafe { RegisterServiceCtrlHandlerW(NAME, Some(control)) };
     if handle.is_null() {
+        log::io_error("service.register_handler", &io::Error::last_os_error());
         return;
     }
     STATUS.store(handle, Ordering::Release);
     let failed = report(SERVICE_START_PENDING, false).is_err()
-        || match option_env!("DPA_NATIVE_PROFILE") {
-            Some(profile) => crate::broker::serve(profile).is_err(),
-            None => crate::run().is_err(),
+        || if crate::deployment::SERVICE_MODE.is_some() {
+            crate::broker::serve_installed().is_err()
+        } else {
+            crate::run().is_err()
         };
     let _ = report(SERVICE_STOPPED, failed);
     STATUS.store(null_mut(), Ordering::Release);

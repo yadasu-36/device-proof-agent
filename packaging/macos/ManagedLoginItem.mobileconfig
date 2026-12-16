@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key><string>Configuration</string>
+    <key>PayloadScope</key><string>System</string>
+    <key>PayloadIdentifier</key><string>org.deviceproof.agent.management</string>
+    <key>PayloadUUID</key><string>537418DB-B096-482B-B20C-909044E20B58</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadDisplayName</key><string>Device Proof Agent</string>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key><string>com.apple.servicemanagement</string>
+            <key>PayloadIdentifier</key><string>org.deviceproof.agent.management.service</string>
+            <key>PayloadUUID</key><string>BDFEE4F8-0C16-42EF-A996-96777FDF800E</string>
+            <key>PayloadVersion</key><integer>1</integer>
+            <key>Rules</key>
+            <array>
+                <dict>
+                    <key>RuleType</key><string>Label</string>
+                    <key>RuleValue</key><string>org.deviceproof.agent</string>
+                </dict>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>

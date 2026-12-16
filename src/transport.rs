@@ -9,7 +9,6 @@ use rcgen::{
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use sha2::{Digest, Sha256};
 use x509_cert::{Certificate, der::Decode};
 use zeroize::Zeroizing;
 
@@ -176,7 +175,7 @@ pub fn initialize(output: &Path, renew: bool) -> TransportResult<()> {
         }
         return Err(error.into());
     }
-    tracing::info!(sha256 = %format!("{:x}", Sha256::digest(certificate)), expires_at = expiry, "Exported public loopback certificate");
+    tracing::info!(expires_at = expiry, "Exported public loopback certificate");
     Ok(())
 }
 
