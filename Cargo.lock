@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "device-proof-agent"
-version = "0.1.6"
+version = "0.1.9"
 dependencies = [
  "axum",
  "axum-server",

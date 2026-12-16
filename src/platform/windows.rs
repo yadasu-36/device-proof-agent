@@ -8,7 +8,7 @@ use p256::pkcs8::EncodePublicKey;
 use rsa::{BigUint, RsaPublicKey};
 use sha2::{Digest, Sha256};
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
-use windows_sys::Win32::Foundation::{FreeLibrary, NTE_BAD_KEYSET};
+use windows_sys::Win32::Foundation::{FreeLibrary, NTE_BAD_KEYSET, TBS_E_TPM_NOT_FOUND};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
 };
@@ -92,7 +92,19 @@ pub fn key_protection() -> Result<KeyProtection, KeyStoreError> {
         FreeLibrary(library);
         result
     };
-    if status != Some(TBS_SUCCESS)
+    protection_from_tpm(status.ok_or(KeyStoreError::Unavailable)?, &info)
+}
+
+fn protection_from_tpm(
+    status: u32,
+    info: &TPM_DEVICE_INFO,
+) -> Result<KeyProtection, KeyStoreError> {
+    // Only an explicit absence permits software storage. A failed query must not
+    // silently switch a TPM-backed device to a different signing identity.
+    if status == TBS_E_TPM_NOT_FOUND as u32 {
+        return Ok(KeyProtection::WindowsLegacyCng);
+    }
+    if status != TBS_SUCCESS
         || info.tpmVersion != TPM_VERSION_20
         || info.tpmInterfaceType == TPM_IFTYPE_EMULATOR
     {
@@ -103,15 +115,15 @@ pub fn key_protection() -> Result<KeyProtection, KeyStoreError> {
 
 fn open_key(create: bool) -> Result<DeviceKey, KeyStoreError> {
     let protection = key_protection()?;
-    let legacy = protection == KeyProtection::WindowsLegacyCng;
-    let provider_name = if legacy {
+    let software_key = protection == KeyProtection::WindowsLegacyCng;
+    let provider_name = if software_key {
         MS_KEY_STORAGE_PROVIDER
     } else {
         MS_PLATFORM_CRYPTO_PROVIDER
     };
     let mut provider = Handle(0);
     let mut key = Handle(0);
-    let name = if legacy {
+    let name = if software_key {
         w!("org.deviceproof.agent.legacy.v1")
     } else {
         w!("org.deviceproof.agent.signing.v1")
@@ -121,7 +133,7 @@ fn open_key(create: bool) -> Result<DeviceKey, KeyStoreError> {
         check(NCryptOpenStorageProvider(&mut provider.0, provider_name, 0))?;
         let status = NCryptOpenKey(provider.0, &mut key.0, name, 0, NCRYPT_SILENT_FLAG);
         if status == NTE_BAD_KEYSET && create {
-            let use_rsa = !legacy && os_version()?.dwMajorVersion == 6;
+            let use_rsa = !software_key && os_version()?.dwMajorVersion == 6;
             check(NCryptCreatePersistedKey(
                 provider.0,
                 &mut key.0,
@@ -176,7 +188,7 @@ fn open_key(create: bool) -> Result<DeviceKey, KeyStoreError> {
                 .unwrap_or(group.len())],
         );
         rsa = match kind.as_str() {
-            "RSA" if !legacy => true,
+            "RSA" if !software_key => true,
             "ECDSA" => false,
             _ => return Err(KeyStoreError::Unavailable),
         };
@@ -358,4 +370,47 @@ pub fn confirm(message: &str, seconds: u32) -> Result<(), KeyStoreError> {
         return Err(KeyStoreError::UserDenied);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::TBS_E_SERVICE_NOT_RUNNING;
+    use windows_sys::Win32::System::TpmBaseServices::{TPM_IFTYPE_HW, TPM_VERSION_12};
+
+    #[test]
+    fn no_tpm_uses_the_existing_software_protection_level() {
+        let protection =
+            protection_from_tpm(TBS_E_TPM_NOT_FOUND as u32, &TPM_DEVICE_INFO::default()).unwrap();
+        assert_eq!(protection, KeyProtection::WindowsLegacyCng);
+        assert_eq!(protection.as_str(), "windows_legacy_cng");
+    }
+
+    #[test]
+    fn tpm_errors_and_unsupported_devices_do_not_select_software_keys() {
+        let mut info = TPM_DEVICE_INFO {
+            tpmVersion: TPM_VERSION_20,
+            tpmInterfaceType: TPM_IFTYPE_HW,
+            ..Default::default()
+        };
+        assert_eq!(
+            protection_from_tpm(TBS_SUCCESS, &info),
+            Ok(KeyProtection::WindowsTpm2)
+        );
+        assert_eq!(
+            protection_from_tpm(TBS_E_SERVICE_NOT_RUNNING as u32, &info),
+            Err(KeyStoreError::Unavailable)
+        );
+        info.tpmVersion = TPM_VERSION_12;
+        assert_eq!(
+            protection_from_tpm(TBS_SUCCESS, &info),
+            Err(KeyStoreError::Unavailable)
+        );
+        info.tpmVersion = TPM_VERSION_20;
+        info.tpmInterfaceType = TPM_IFTYPE_EMULATOR;
+        assert_eq!(
+            protection_from_tpm(TBS_SUCCESS, &info),
+            Err(KeyStoreError::Unavailable)
+        );
+    }
 }

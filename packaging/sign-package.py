@@ -42,9 +42,48 @@ def sign_windows_file(path, directory, environment):
     signed.replace(path)
 
 
+def cargo_metadata():
+    return json.loads(run(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+                          cwd=ROOT, stdout=subprocess.PIPE).stdout)
+
+
+def publish_windows_file(installer, directory, environment):
+    sign_windows_file(installer, directory, environment)
+    output = DIST / installer.name
+    installer.replace(output)
+    digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    output.with_suffix(".exe.sha256").write_text(f"{digest}  {output.name}\n", encoding="ascii")
+    print(output)
+
+
+def bundle_windows(source, directory, environment):
+    version = cargo_metadata()["packages"][0]["version"]
+    source = source.resolve(strict=True)
+    certificate = source / "DeviceProofAgent-windows-Installer.cer"
+    trusted = directory / "payload.pem"
+    run(["openssl", "x509", "-inform", "DER", "-in", certificate, "-out", trusted])
+    inputs = []
+    for arch in ("x64", "x86"):
+        name = f"DeviceProofAgent-{version}-windows-{arch}.exe"
+        installer = directory / name
+        installer.write_bytes((source / name).read_bytes())
+        digest = hashlib.sha256(installer.read_bytes()).hexdigest()
+        expected = (source / f"{name}.sha256").read_text(encoding="ascii").strip()
+        if expected != f"{digest}  {name}":
+            raise ValueError(f"Checksum mismatch for {name}")
+        run(["osslsigncode", "verify", "-CAfile", trusted, "-in", installer], stdout=subprocess.PIPE)
+        inputs.append(f"-D{arch.upper()}_INSTALLER={installer}")
+
+    bundle = directory / f"DeviceProofAgent-{version}-windows.exe"
+    run(["makensis", "-V2", f"-DAPP_VERSION={version}", *inputs, f"-DOUTPUT_FILE={bundle}",
+         ROOT / "packaging/windows/universal.nsi"], cwd=ROOT)
+    publish_windows_file(bundle, directory, environment)
+    if source != DIST:
+        (DIST / certificate.name).write_bytes(certificate.read_bytes())
+
+
 def build_windows(directory, environment, architecture):
-    metadata = json.loads(run(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
-                              cwd=ROOT, stdout=subprocess.PIPE).stdout)
+    metadata = cargo_metadata()
     version = metadata["packages"][0]["version"]
     cpu = {"x64": "x86_64", "x86": "i686"}[architecture]
     target = f"{cpu}-win7-windows-gnu"
@@ -83,12 +122,7 @@ def build_windows(directory, environment, architecture):
          f"-DCONFIG_FILE={configuration}", f"-DOUTPUT_FILE={installer}",
          f"-DCROSS_SIGNER={Path(__file__).resolve()}", ROOT / "packaging/windows/installer.nsi"],
         env=dict(environment, DPA_SIGNING_DIRECTORY=str(directory)), cwd=ROOT)
-    sign_windows_file(installer, directory, environment)
-    output = DIST / installer.name
-    installer.replace(output)
-    digest = hashlib.sha256(output.read_bytes()).hexdigest()
-    output.with_suffix(".exe.sha256").write_text(f"{digest}  {output.name}\n", encoding="ascii")
-    print(output)
+    publish_windows_file(installer, directory, environment)
 
 
 def main():
@@ -99,6 +133,8 @@ def main():
     mac.add_argument("output", type=Path)
     windows = commands.add_parser("windows")
     windows.add_argument("--arch", choices=["x64", "x86", "all"], default="all")
+    bundle = commands.add_parser("windows-bundle", help="Wrap verified x64 and x86 installers without rebuilding them")
+    bundle.add_argument("source", type=Path, help="Directory containing installers, SHA-256 files and signing certificate")
     commands.add_parser("uninstaller").add_argument("source", type=Path)
     options = parser.parse_args()
     if options.platform == "windows" and not os.environ.get("DPA_PACKAGE_CONFIG"):
@@ -118,6 +154,8 @@ def main():
             run([tool, "sign", "--pem-file", "/dev/stdin", "--timestamp-url", "none", options.source, directory / "signed.pkg"],
                 input=private_key + certificate.read_bytes())
             (directory / "signed.pkg").replace(options.output)
+        elif options.platform == "windows-bundle":
+            bundle_windows(options.source, directory, environment)
         else:
             architectures = ["x64", "x86"] if options.arch == "all" else [options.arch]
             for architecture in architectures:

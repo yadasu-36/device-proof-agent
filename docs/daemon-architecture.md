@@ -16,7 +16,7 @@
 | 本机 TLS 密钥 | 每次新安装独立生成。私钥保存在系统凭据库，公开证书仅包含 `127.0.0.1` 和 `localhost`，只允许服务端认证。 |
 | 服务端挑战签名密钥 | 本机固定信任 `challengePublicKey`。服务端签署账号、来源、动作、有效期和接收公钥指纹。 |
 | 服务端证明解密密钥 | 本机只配置 `proofEncryptionPublicKey`。解密私钥仅由服务端保管，网页无权指定接收方。 |
-| 设备签名密钥 | macOS 使用 Secure Enclave，密钥封装保存在 Keychain。Windows 使用当前用户的 Microsoft Platform Crypto Provider，要求 TPM 2.0 和不可导出的 ECDSA P-256 密钥。缺失安全硬件时拒绝签名。 |
+| 设备签名密钥 | macOS 使用 Secure Enclave，密钥封装保存在 Keychain。Windows 系统服务优先通过 Microsoft Platform Crypto Provider 使用 TPM 2.0。Windows 7 SP1 或系统明确返回 `TBS_E_TPM_NOT_FOUND` 时，服务通过 Microsoft Software Key Storage Provider 使用不可导出的 ECDSA P-256 软件密钥。两种密钥独立存储。 |
 | 发布清单密钥 | `releasePublicKey` 单独验证升级清单。三种服务端公钥按解析后的曲线点比较，拒绝复用。 |
 | 安装包发布身份 | 系统安装器检查代码签名。测试发布身份需要通过独立渠道核对，不能据此信任设备证明。 |
 
@@ -106,7 +106,7 @@ for each address in transmitted order
 
 macOS 读取 `IOPlatformExpertDevice` 的 UUID 和序列号，从内置网卡的控制器读取 `IOMACAddress`。Windows 读取 SMBIOS Type 1，使用物理以太网或无线接口的 `PermanentPhysicalAddress`。至少需要一个有效平台标识及一条有效永久 MAC。拒绝占位值、全零、广播、多播及伪作永久地址的本地管理地址。
 
-服务端使用密钥保护的 HMAC 对规范化硬件组件生成分版本硬件码，按权限加密保存必要原值。只在受控审计中展示脱敏字段。`reportedKeyProtection` 取 `macos_secure_enclave` 或 `windows_tpm2`。硬件字段签名可以发现签名后被修改的数据。恶意本机管理员或被修改的系统仍可能在采集前提供虚假信息。需要独立可信硬件证明的部署应在服务端核验平台证明或受管设备记录。当前未实现远程硬件证明。
+服务端使用密钥保护的 HMAC 对规范化硬件组件生成分版本硬件码，按权限加密保存必要原值。只在受控审计中展示脱敏字段。`reportedKeyProtection` 取 `macos_secure_enclave`、`windows_tpm2` 或 `windows_legacy_cng`。软件 CNG 使用最后一种标记，必须由服务端明确允许。硬件字段签名可以发现签名后被修改的数据。恶意本机管理员或被修改的系统仍可能在采集前提供虚假信息。需要独立可信硬件证明的部署应在服务端核验平台证明或受管设备记录。当前未实现远程硬件证明。
 
 | 场景 | 服务端处理 |
 | --- | --- |

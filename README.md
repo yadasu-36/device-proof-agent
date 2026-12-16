@@ -2,13 +2,22 @@
 
 供网页登录使用的本机设备证明服务，采用 [MIT 许可证](LICENSE)。Rust 负责协议、HTTPS 和升级，macOS 通过 Swift 调用 CryptoKit 与 IOKit，Windows 通过系统 API 调用 TPM 和网卡接口。
 
-## Windows v0.1.6
+## Windows v0.1.9
 
-从 [Windows 发布页](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.6) 下载自签名测试安装包和对应的 SHA-256 校验文件。64 位 Windows 选 `x64`，32 位 Windows 选 `x86`，与浏览器位数无关。安装需要管理员权限，安装后由 Windows 服务自动启动，无需浏览器扩展。可在安装目录运行 `device-proof-agent.exe --check-running` 检查服务。
+从 [Windows 发布页](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.9) 下载 `DeviceProofAgent-0.1.9-windows.exe` 和对应的 SHA-256 校验文件。安装包自动选择 x64 或 x86，不支持 ARM64。最低支持 Windows 7 SP1，需要通用 C 运行库和 SHA-2 签名支持。请以管理员身份安装，静默安装可传入 `/S`。安装完成后可用 `sc.exe query DeviceProofAgent` 查看服务状态，在安装目录运行 `device-proof-agent.exe --check-running` 检查服务。无需浏览器扩展。
+
+统一安装包和内部组件均使用自签名测试证书。外层 EXE 对应 `DeviceProofAgent-windows-bundle-Installer.cer`，内置安装器、服务程序和卸载程序对应 `DeviceProofAgent-windows-Installer.cer`。请用统一包对应的 SHA-256 校验下载文件。
+
+Windows 8 及以上优先使用 TPM 2.0。系统明确报告找不到 TPM 时，服务使用 Windows 自带的软件 CNG 密钥，无需安装额外组件。Windows 7 SP1 沿用软件 CNG。服务端必须明确允许 `windows_legacy_cng` 才能接受软件密钥签名。TPM 查询异常、模拟器和 TPM 1.2 不会触发自动切换。若已绑定的设备改用另一种密钥，需按服务端的设备恢复流程处理。
 
 此包内置配对公钥，供配套服务端联调。支持本机回环 HTTP 入口和内网 IPv4 的 HTTP 端口 `8012`、`19080`，站点须通过签名验证。固定站点列表为空，原有固定 HTTPS 入口不可用。已有固定站点配置的安装不能直接覆盖升级，请保留原配置和设备身份，先核对迁移方案。
 
-构建窗口版时，先用 `python3 -B browser/window.py deployment.json window.json` 生成公开配置。仅使用动态内网地址时将 `allowedOrigins` 设为空数组，指定 `privateHttpPorts`、登录路径和配对公钥。交叉打包命令为 `DPA_PACKAGE_CONFIG="$PWD/window.json" python3 packaging/sign-package.py windows --arch all`。
+构建窗口版时，先用 `python3 -B browser/window.py deployment.json window.json` 生成公开配置。仅使用动态内网地址时将 `allowedOrigins` 设为空数组，指定 `privateHttpPorts`、登录路径和配对公钥。按顺序执行以下命令，第二步校验并原样封装两个已签名安装器。
+
+```sh
+DPA_PACKAGE_CONFIG="$PWD/window.json" python3 packaging/sign-package.py windows --arch all
+DPA_OUTPUT_DIR="$PWD/dist/universal" python3 packaging/sign-package.py windows-bundle "$PWD/dist"
+```
 
 ## v0.1.0 旧版 HTTPS 直连说明
 
