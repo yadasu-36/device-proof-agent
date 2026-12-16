@@ -1,0 +1,322 @@
+:root {
+  --agent-red: #D93832;
+  --agent-red-hover: #C22D28;
+  --agent-red-active: #A82420;
+  --agent-red-soft: #FDF2F2;
+  --agent-red-border: #F5C6C4;
+  --agent-red-focus: rgba(217, 56, 50, 0.24);
+
+  --bg-page: #FFFFFF;
+  --bg-card: #F8F9FA;
+  --bg-disabled: #F3F4F6;
+
+  --text-primary: #1F2329;
+  --text-secondary: #525866;
+  --text-muted: #646A73;
+
+  --border-default: #D5D9E0;
+  --border-subtle: #EAECEF;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-height: 100%;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  border-top: 4px solid var(--agent-red);
+}
+
+.dialog {
+  width: 100%;
+  max-width: 440px;
+  min-height: calc(100vh - 4px);
+  margin: 0 auto;
+  padding: 18px 24px 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+.dialog-header {
+  margin-bottom: 14px;
+}
+
+.badge {
+  display: inline-block;
+  margin-bottom: 8px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background-color: var(--agent-red-soft);
+  border: 1px solid var(--agent-red-border);
+  color: var(--agent-red);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+}
+
+.dialog-title {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.dialog-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.context-card {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.context-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.context-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  column-gap: 10px;
+  align-items: baseline;
+}
+
+.context-label {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.context-value {
+  margin: 0;
+  min-width: 0;
+  min-height: 1.45em;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.context-value-origin {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field + .field {
+  margin-top: 12px;
+}
+
+.field-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.field-input {
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+.field-input::placeholder {
+  color: #9AA0A8;
+}
+
+.field-input:hover:not(:disabled) {
+  border-color: #B4BBC6;
+}
+
+.field-input:focus,
+.field-input:focus-visible {
+  outline: 2px solid transparent;
+  border-color: var(--agent-red);
+  box-shadow: 0 0 0 3px var(--agent-red-focus);
+}
+
+.field-input:disabled {
+  background-color: var(--bg-disabled);
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.error-message {
+  margin: 8px 0 0;
+  min-height: 20px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--agent-red);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.actions {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.btn {
+  flex: 1 1 120px;
+  min-width: 0;
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 6px;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--agent-red);
+  outline-offset: 2px;
+}
+
+.btn-primary {
+  border: 1px solid var(--agent-red);
+  background-color: var(--agent-red);
+  color: #FFFFFF;
+}
+
+.btn-primary:hover:not(:disabled) {
+  border-color: var(--agent-red-hover);
+  background-color: var(--agent-red-hover);
+}
+
+.btn-primary:active:not(:disabled) {
+  border-color: var(--agent-red-active);
+  background-color: var(--agent-red-active);
+}
+
+.btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background-color: var(--bg-card);
+  border-color: #BFC5CE;
+}
+
+.btn-secondary:active:not(:disabled) {
+  background-color: #EFF1F4;
+}
+
+.btn-secondary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.dialog-footer {
+  margin-top: auto;
+  padding-top: 14px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+@media (max-width: 380px) {
+  .dialog {
+    padding: 14px 16px 12px;
+  }
+
+  .context-row {
+    grid-template-columns: 56px minmax(0, 1fr);
+    column-gap: 8px;
+  }
+}
+
+@media (max-width: 320px) {
+  .context-row {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 2px;
+  }
+}
+
+@media (max-height: 520px) {
+  .dialog {
+    padding-top: 12px;
+    padding-bottom: 10px;
+  }
+
+  .dialog-header,
+  .context-card {
+    margin-bottom: 10px;
+  }
+
+  .field + .field {
+    margin-top: 8px;
+  }
+
+  .dialog-footer {
+    padding-top: 10px;
+  }
+}

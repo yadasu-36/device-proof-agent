@@ -15,7 +15,14 @@ mod native;
 mod native;
 #[cfg(any(windows, test))]
 mod smbios;
-pub use native::{HARDWARE_SOURCE, KEY_SOURCE, MAC_SOURCE};
+pub use native::{HARDWARE_SOURCE, MAC_SOURCE};
+
+pub fn key_source() -> &'static str {
+    #[cfg(windows)]
+    return native::key_protection().map_or("unavailable", |protection| protection.as_str());
+    #[cfg(target_os = "macos")]
+    native::KEY_SOURCE
+}
 
 pub struct PlatformStore;
 static READY: AtomicBool = AtomicBool::new(false);
@@ -44,17 +51,15 @@ fn identity_from_point(
 
 impl DeviceKeyStore for PlatformStore {
     fn confirm_user_action(&self, claims: &ChallengeClaims) -> Result<(), KeyStoreError> {
-        let action = match claims.action {
-            ChallengeAction::Login => return Ok(()),
-            ChallengeAction::FirstBind => "将当前电脑绑定到此账号",
-            ChallengeAction::KeyRecovery => "恢复此账号在当前电脑上的设备授权",
-        };
+        if !claims.action.requires_confirmation() {
+            return Ok(());
+        }
         let remaining = claims.expires_at.saturating_sub(crate::unix_time()).min(90);
         if remaining == 0 {
             return Err(KeyStoreError::UserDenied);
         }
         let message = format!(
-            "是否{action}？\n站点：{}\n账号：{}\n将加密提交设备公钥、硬件标识和网卡地址。若非本人操作，请取消。",
+            "是否恢复此账号在当前电脑上的设备授权？\n站点：{}\n账号：{}\n恢复成功后原密钥将失效。若非本人操作，请取消。",
             claims.origin, claims.account_display
         );
         native::confirm(&message, remaining as u32)

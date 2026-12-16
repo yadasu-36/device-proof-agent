@@ -85,6 +85,35 @@ fn validity(certificate: &[u8], now: u64) -> TransportResult<u64> {
     Ok(expiry)
 }
 
+pub fn renewal_due(bytes: &[u8]) -> TransportResult<bool> {
+    let validity = Certificate::from_der(bytes)?.tbs_certificate.validity;
+    Ok(validity.not_after.to_unix_duration().as_secs() <= crate::unix_time() + 30 * 86400)
+}
+
+#[cfg(target_os = "macos")]
+pub fn clear_backup() -> TransportResult<()> {
+    match credential_for(SERVICE, "loopback-previous")?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn restore(output: &Path) -> TransportResult<()> {
+    let backup = Zeroizing::new(credential_for(SERVICE, "loopback-previous")?.get_secret()?);
+    let (certificate, _) = parse_identity(&backup)?;
+    let mut public =
+        tempfile::NamedTempFile::new_in(output.parent().ok_or("missing certificate directory")?)?;
+    std::io::Write::write_all(&mut public, certificate)?;
+    use std::os::unix::fs::PermissionsExt;
+    public
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    credential()?.set_secret(&backup)?;
+    public.persist(output)?;
+    clear_backup()
+}
+
 pub fn initialize(output: &Path, renew: bool) -> TransportResult<()> {
     let entry = credential()?;
     let original = match entry.get_secret() {
@@ -125,12 +154,22 @@ pub fn initialize(output: &Path, renew: bool) -> TransportResult<()> {
             .set_permissions(std::fs::Permissions::from_mode(0o644))?;
     }
     if let Some(updated) = &replacement {
+        #[cfg(target_os = "macos")]
+        if let Some(old) = original.as_ref() {
+            let backup = credential_for(SERVICE, "loopback-previous")?;
+            if !matches!(backup.get_secret(), Err(keyring::Error::NoEntry)) {
+                return Err("resolve pending certificate rotation first".into());
+            }
+            backup.set_secret(old)?;
+        }
         entry.set_secret(updated)?;
     }
     if let Err(error) = temporary.persist(output) {
         if replacement.is_some() {
             if let Some(previous) = original {
                 entry.set_secret(&previous)?;
+                #[cfg(target_os = "macos")]
+                clear_backup()?;
             } else {
                 remove()?;
             }
@@ -154,6 +193,38 @@ pub fn load() -> TransportResult<RustlsConfig> {
     let now = crate::unix_time();
     if validity(certificate, now)?.saturating_sub(now) < 30 * 86_400 {
         tracing::warn!("Renew and redeploy the loopback certificate within 30 days");
+    }
+    Ok(config)
+}
+
+#[cfg(windows)]
+pub fn load_service(directory: &Path) -> TransportResult<RustlsConfig> {
+    let sealed = directory.join("loopback.dpapi");
+    let exported = directory.join("loopback.cer");
+    let identity = if sealed.try_exists()? {
+        crate::service::protect(&std::fs::read(&sealed)?, false)?
+    } else {
+        if exported.try_exists()? {
+            return Err("missing service transport identity; repair installation".into());
+        }
+        let generated = generate_identity()?;
+        let encrypted = crate::service::protect(&generated, true)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        std::io::Write::write_all(&mut temporary, &encrypted)?;
+        temporary.persist_noclobber(&sealed)?;
+        generated
+    };
+    let (certificate, config) = parse_identity(&identity)?;
+    crate::installation::validate_certificate(certificate)?;
+    if exported.try_exists()? {
+        if std::fs::read(&exported)? != certificate {
+            return Err("service certificate does not match the transport identity".into());
+        }
+    } else {
+        std::fs::write(exported, certificate)?;
+    }
+    if validity(certificate, crate::unix_time())?.saturating_sub(crate::unix_time()) < 30 * 86400 {
+        tracing::warn!("Renew the local certificate within 30 days");
     }
     Ok(config)
 }
@@ -215,6 +286,10 @@ mod tests {
         let identity = generate_identity().unwrap();
         let (certificate, _) = parse_identity(&identity).unwrap();
         let expiry = validity(certificate, crate::unix_time()).unwrap();
+        crate::installation::validate_certificate(certificate).unwrap();
+        let mut modified = certificate.to_vec();
+        *modified.last_mut().unwrap() ^= 1;
+        assert!(crate::installation::validate_certificate(&modified).is_err());
         assert!(validity(certificate, 0).is_err());
         assert!(validity(certificate, expiry - 1).is_ok());
         assert!(validity(certificate, expiry).is_err());

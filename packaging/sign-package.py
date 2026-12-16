@@ -9,7 +9,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DIST = ROOT / "dist"
+DIST = Path(os.environ.get("DPA_OUTPUT_DIR") or ROOT / "dist").resolve()
 
 
 def run(arguments, **options):
@@ -42,14 +42,30 @@ def sign_windows_file(path, directory, environment):
     signed.replace(path)
 
 
-def build_windows(directory, environment):
+def build_windows(directory, environment, architecture):
     metadata = json.loads(run(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
                               cwd=ROOT, stdout=subprocess.PIPE).stdout)
     version = metadata["packages"][0]["version"]
-    target = "x86_64-pc-windows-gnu"
+    cpu = {"x64": "x86_64", "x86": "i686"}[architecture]
+    target = f"{cpu}-win7-windows-gnu"
     build = ["cargo", "build", "--release", "--locked", "--target", target]
     libraries = run(["rustc", "--print", "target-libdir", "--target", target], stdout=subprocess.PIPE, text=True).stdout.strip()
-    build_environment = dict(os.environ, CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="x86_64-w64-mingw32-gcc")
+    configuration = Path(os.environ["DPA_PACKAGE_CONFIG"]).resolve(strict=True)
+    profile = json.loads(configuration.read_bytes())
+    native = "extensionIds" in profile or "window" in profile
+    build_environment = os.environ.copy()
+    build_environment.pop("DPA_NATIVE_PROFILE", None)
+    build_environment.pop("DPA_SYSTEM_SERVICE", None)
+    if native:
+        build_environment["DPA_NATIVE_PROFILE"] = json.dumps(profile, separators=(",", ":"))
+        build_environment["DPA_SYSTEM_SERVICE"] = "1"
+    validation = ["cargo", "run", "--locked", "--release", "--quiet", "--", "--config", configuration, "--check-config"]
+    run(validation, cwd=ROOT, env=build_environment)
+    target_key = target.replace("-", "_")
+    compiler = f"{cpu}-w64-mingw32-gcc"
+    build_environment[f"CARGO_TARGET_{target_key.upper()}_LINKER"] = compiler
+    build_environment[f"CC_{target_key}"] = compiler
+    build_environment[f"AR_{target_key}"] = f"{cpu}-w64-mingw32-ar"
     if not list(Path(libraries).glob("libstd-*.rlib")):
         build.extend(["-Z", "build-std=std,panic_abort"])
         build_environment["RUSTC_BOOTSTRAP"] = "1"
@@ -57,9 +73,13 @@ def build_windows(directory, environment):
     binary = directory / "device-proof-agent.exe"
     binary.write_bytes((Path(metadata["target_directory"]) / target / "release" / binary.name).read_bytes())
     sign_windows_file(binary, directory, environment)
-    installer = directory / f"DeviceProofAgent-{version}-windows-x64.exe"
-    configuration = Path(os.environ.get("DPA_PACKAGE_CONFIG", ROOT / "packaging/config.example.json")).resolve(strict=True)
-    run(["makensis", "-V2", f"-DAPP_VERSION={version}", f"-DAGENT_BINARY={binary}",
+    installer = directory / f"DeviceProofAgent-{version}-windows-{architecture}.exe"
+    mode = ["-DNATIVE_MESSAGING"] if native else []
+    if 'window' in profile:
+        mode.append('-DVERIFY_WINDOW')
+    elif native and (configuration.parent / 'extension.zip').is_file():
+        mode.append(f'-DBROWSER_BUNDLE={configuration.parent}')
+    run(["makensis", "-V2", *mode, f"-DAPP_VERSION={version}", f"-DAPP_ARCH={architecture}", f"-DAGENT_BINARY={binary}",
          f"-DCONFIG_FILE={configuration}", f"-DOUTPUT_FILE={installer}",
          f"-DCROSS_SIGNER={Path(__file__).resolve()}", ROOT / "packaging/windows/installer.nsi"],
         env=dict(environment, DPA_SIGNING_DIRECTORY=str(directory)), cwd=ROOT)
@@ -77,9 +97,12 @@ def main():
     mac = commands.add_parser("macos")
     mac.add_argument("source", type=Path)
     mac.add_argument("output", type=Path)
-    commands.add_parser("windows")
+    windows = commands.add_parser("windows")
+    windows.add_argument("--arch", choices=["x64", "x86", "all"], default="all")
     commands.add_parser("uninstaller").add_argument("source", type=Path)
     options = parser.parse_args()
+    if options.platform == "windows" and not os.environ.get("DPA_PACKAGE_CONFIG"):
+        parser.error("DPA_PACKAGE_CONFIG must name a validated deployment configuration")
     if options.platform == "uninstaller":
         sign_windows_file(options.source, Path(os.environ["DPA_SIGNING_DIRECTORY"]), os.environ)
         return
@@ -96,7 +119,9 @@ def main():
                 input=private_key + certificate.read_bytes())
             (directory / "signed.pkg").replace(options.output)
         else:
-            build_windows(directory, environment)
+            architectures = ["x64", "x86"] if options.arch == "all" else [options.arch]
+            for architecture in architectures:
+                build_windows(directory, environment, architecture)
         run(["openssl", "x509", "-in", certificate, "-outform", "DER", "-out",
              DIST / f"DeviceProofAgent-{options.platform}-Installer.cer"])
 

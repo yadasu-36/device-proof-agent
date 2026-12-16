@@ -30,10 +30,15 @@ use tracing::{error, info};
 
 use device_proof_agent::envelope::{SealedProof, recipient_hash};
 use device_proof_agent::updates::{UpdateConfig, UpdateManager};
-use device_proof_agent::{DeviceAgent, ProofError, SignedChallenge};
+use device_proof_agent::{ChallengeAction, DeviceAgent, ProofError, SignedChallenge};
 use platform::PlatformStore;
 
+mod broker;
+mod installation;
+mod native;
 mod platform;
+#[cfg(windows)]
+mod service;
 mod transport;
 
 const LOCAL_ADDRESS: &str = "127.0.0.1:47321";
@@ -42,6 +47,28 @@ const MAX_REQUESTS_PER_MINUTE: u32 = 60;
 #[derive(Parser)]
 #[command(version, about = "Device Proof Agent")]
 struct Options {
+    #[cfg(windows)]
+    #[arg(long, requires = "config", conflicts_with_all = ["check_config", "check_updates", "install_update", "check_service", "check_certificate", "check_port"])]
+    service: bool,
+    #[cfg(windows)]
+    #[arg(long, exclusive = true, value_enum)]
+    service_trust: Option<service::Trust>,
+    #[arg(long, requires = "config", conflicts_with_all = ["check_config", "check_updates", "install_update"])]
+    check_service: Option<PathBuf>,
+    #[arg(long, requires = "check_config")]
+    check_upgrade: Option<PathBuf>,
+    #[arg(long, exclusive = true)]
+    check_certificate: Option<PathBuf>,
+    #[arg(long, exclusive = true)]
+    check_renewal: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    #[arg(long, exclusive = true)]
+    restore_tls: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    #[arg(long, exclusive = true)]
+    commit_tls: bool,
+    #[arg(long, exclusive = true)]
+    check_port: bool,
     #[arg(long)]
     config: Option<PathBuf>,
     #[arg(long)]
@@ -58,7 +85,7 @@ struct Options {
     remove_tls: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentConfig {
     allowed_origins: BTreeSet<String>,
@@ -152,26 +179,77 @@ struct ProveRequest {
     challenge: SignedChallenge,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    if let Some(profile) = option_env!("DPA_NATIVE_PROFILE") {
+        let result = if option_env!("DPA_SYSTEM_SERVICE") == Some("1") {
+            broker::entry(profile)
+        } else {
+            native::run(profile)
+        };
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
-    if let Err(error) = run().await {
+    #[cfg(windows)]
+    if Options::parse().service {
+        if let Err(error) = service::dispatch() {
+            error!(%error, "Unable to connect to Windows Service Control Manager");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Err(error) = run() {
         error!(%error, "Device Proof Agent stopped");
         std::process::exit(1);
     }
 }
 
+#[tokio::main]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = Options::parse();
+    #[cfg(target_os = "macos")]
+    if let Some(path) = options.restore_tls {
+        return transport::restore(&path);
+    }
+    #[cfg(target_os = "macos")]
+    if options.commit_tls {
+        return transport::clear_backup();
+    }
+    if let Some(path) = options.check_renewal {
+        if !transport::renewal_due(&std::fs::read(path)?)? {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if let Some(operation) = options.service_trust {
+        return service::manage_trust(operation);
+    }
     if let Some(output) = options.init_tls {
         return transport::initialize(&output, options.renew_tls);
     }
     if options.remove_tls {
         return transport::remove();
     }
-    let state = AgentConfig::load(&options)?.into_state()?;
+    if let Some(path) = options.check_certificate {
+        return installation::validate_certificate(&std::fs::read(path)?);
+    }
+    if options.check_port {
+        std::net::TcpListener::bind(LOCAL_ADDRESS)?;
+        return Ok(());
+    }
+    let config = AgentConfig::load(&options)?;
+    if let Some(previous) = options.check_upgrade.as_ref() {
+        installation::validate_upgrade(&config, previous)?;
+    }
+    let state = config.into_state()?;
+    if let Some(path) = options.check_service {
+        return installation::verify_service(&state.allowed_origins, &path).await;
+    }
     if options.check_config {
         info!("Device Proof Agent configuration is valid");
         return Ok(());
@@ -190,6 +268,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    #[cfg(windows)]
+    let tls = if options.service {
+        let home = std::env::current_exe()?
+            .parent()
+            .ok_or("missing installation path")?
+            .to_owned();
+        transport::load_service(&home.join("transport"))?
+    } else {
+        transport::load()?
+    };
+    #[cfg(not(windows))]
     let tls = transport::load()?;
     if let Some(updater) = state.updates.clone() {
         tokio::spawn(async move {
@@ -208,6 +297,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     listener.set_nonblocking(true)?;
     let handle = axum_server::Handle::new();
     let server = axum_server::from_tcp_rustls(listener, tls)?.handle(handle.clone());
+    #[cfg(windows)]
+    if options.service {
+        service::running()?;
+    }
     tokio::spawn(async move {
         shutdown_signal().await;
         handle.graceful_shutdown(Some(Duration::from_secs(10)));
@@ -275,10 +368,11 @@ async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> 
         "protocolVersion": 1,
         "platform": env::consts::OS,
         "architecture": env::consts::ARCH,
-        "deviceKeyStore": platform::KEY_SOURCE,
+        "deviceKeyStore": platform::key_source(),
         "hardwareIdentity": platform::HARDWARE_SOURCE,
         "macAddressCollection": platform::MAC_SOURCE,
         "nativeConsentUi": true,
+        "firstBindRequiresConfirmation": ChallengeAction::FirstBind.requires_confirmation(),
         "proofEncryption": "HPKE-P256-HKDF-SHA256-AES256GCM",
         "hardwareAttestation": "not_implemented",
         "signedUpdates": state.updates.is_some(),
@@ -436,6 +530,13 @@ async fn shutdown_signal() {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        if service::active() {
+            service::wait_for_stop().await;
+            return;
+        }
+    }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
@@ -492,7 +593,8 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(value["productionReady"], false);
-        assert_eq!(value["deviceKeyStore"], platform::KEY_SOURCE);
+        assert_eq!(value["deviceKeyStore"], platform::key_source());
+        assert_eq!(value["firstBindRequiresConfirmation"], false);
         assert_eq!(value["proofEncryption"], "HPKE-P256-HKDF-SHA256-AES256GCM");
         let install = router(state())
             .unwrap()

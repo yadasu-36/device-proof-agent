@@ -2,16 +2,32 @@ param(
     [string]$CertificateThumbprint,
     [string]$Configuration,
     [string]$MakeNsis,
-    [string]$SignTool
+    [string]$TimestampUrl,
+    [switch]$Release,
+    [string]$SignTool,
+    [ValidateSet('x64', 'x86')]
+    [string]$Architecture = 'x64'
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $outputDirectory = Join-Path $projectRoot 'dist'
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 if (-not $Configuration) {
-    $Configuration = Join-Path $projectRoot 'packaging/config.example.json'
+    throw 'Supply the deployment configuration.'
 }
 $Configuration = (Resolve-Path -LiteralPath $Configuration).Path
+$configText = Get-Content -Raw -LiteralPath $Configuration -Encoding UTF8
+$deployment = $configText | ConvertFrom-Json
+$defines = @()
+$timestamp = @()
+if ($Release) {
+    if (-not $CertificateThumbprint -or $TimestampUrl -notmatch '^https://[A-Za-z0-9./_:-]+$') {
+        throw 'Release builds require a trusted signer and HTTPS timestamp URL.'
+    }
+    $timestamp = @('/tr', $TimestampUrl, '/td', 'SHA256')
+    $defines += '/DRELEASE_BUILD'
+}
+$defines += '/DTIMESTAMP_OPTIONS=' + ($timestamp -join ' ')
 if (-not $MakeNsis) {
     $MakeNsis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
     if (-not $MakeNsis) { $MakeNsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe' }
@@ -39,26 +55,57 @@ if ($CertificateThumbprint) {
 }
 if (-not $certificate.HasPrivateKey) { throw 'The signing identity must contain its private key in the Windows certificate store.' }
 Push-Location $projectRoot
+$previousProfile = $env:DPA_NATIVE_PROFILE
+$previousService = $env:DPA_SYSTEM_SERVICE
 try {
-    & cargo build --locked --release --target x86_64-pc-windows-msvc
+    $env:DPA_NATIVE_PROFILE = $null
+    $env:DPA_SYSTEM_SERVICE = $null
+    if ($deployment.extensionIds -or $deployment.window) {
+        $env:DPA_NATIVE_PROFILE = $configText
+        $env:DPA_SYSTEM_SERVICE = '1'
+        $defines += '/DNATIVE_MESSAGING'
+        $bundle = Split-Path -Parent $Configuration
+        if ($deployment.window) {
+            $defines += '/DVERIFY_WINDOW'
+        } elseif (Test-Path -LiteralPath (Join-Path $bundle 'extension.zip') -PathType Leaf) {
+            $defines += "/DBROWSER_BUNDLE=$bundle"
+        } elseif ($Release) {
+            throw 'Generate the companion extension and native.json together with browser/build.py.'
+        }
+    }
+    $cpu = if ($Architecture -eq 'x86') { 'i686' } else { 'x86_64' }
+    $target = "$cpu-win7-windows-msvc"
+    & cargo +nightly build -Z build-std=std,panic_abort --locked --release --target $target
     if ($LASTEXITCODE -ne 0) { throw 'The Windows Rust build failed.' }
-    $binary = Join-Path $projectRoot 'target/x86_64-pc-windows-msvc/release/device-proof-agent.exe'
-    & $SignTool sign /fd SHA256 /sha1 $certificate.Thumbprint /s My $binary
+    $binary = Join-Path $projectRoot "target/$target/release/device-proof-agent.exe"
+    $check = Start-Process -FilePath $binary -ArgumentList "--config `"$Configuration`" --check-config" -Wait -PassThru
+    if ($check.ExitCode -ne 0) { throw 'Configuration verification failed.' }
+    & $SignTool sign /fd SHA256 @timestamp /sha1 $certificate.Thumbprint /s My $binary
     if ($LASTEXITCODE -ne 0) { throw 'Executable signing failed.' }
+    if ($Release) {
+        & $SignTool verify /pa /all /tw $binary
+        if ($LASTEXITCODE -ne 0) { throw 'Executable signature is not trusted.' }
+    }
     $metadata = (& cargo metadata --no-deps --format-version 1 | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read package metadata.' }
     $version = ($metadata.packages | Where-Object name -eq 'device-proof-agent').version
-    $installer = Join-Path $outputDirectory "DeviceProofAgent-$version-windows-x64.exe"
-    & $MakeNsis "/DAPP_VERSION=$version" "/DAGENT_BINARY=$binary" "/DCONFIG_FILE=$Configuration" `
+    $installer = Join-Path $outputDirectory "DeviceProofAgent-$version-windows-$Architecture.exe"
+    & $MakeNsis @defines "/DAPP_VERSION=$version" "/DAPP_ARCH=$Architecture" "/DAGENT_BINARY=$binary" "/DCONFIG_FILE=$Configuration" `
         "/DOUTPUT_FILE=$installer" "/DSIGNTOOL=$SignTool" "/DSIGNING_THUMBPRINT=$($certificate.Thumbprint)" `
         (Join-Path $PSScriptRoot 'installer.nsi')
     if ($LASTEXITCODE -ne 0) { throw 'NSIS packaging failed.' }
-    & $SignTool sign /fd SHA256 /sha1 $certificate.Thumbprint /s My $installer
+    & $SignTool sign /fd SHA256 @timestamp /sha1 $certificate.Thumbprint /s My $installer
     if ($LASTEXITCODE -ne 0) { throw 'Installer signing failed.' }
+    if ($Release) {
+        & $SignTool verify /pa /all /tw $installer
+        if ($LASTEXITCODE -ne 0) { throw 'Installer signature is not trusted.' }
+    }
     Export-Certificate -Cert $certificate -FilePath (Join-Path $outputDirectory 'DeviceProofAgent-Publisher.cer') | Out-Null
     ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + (Split-Path -Leaf $installer)) |
         Set-Content -LiteralPath "$installer.sha256" -Encoding ASCII
     Write-Output $installer
 } finally {
+    $env:DPA_NATIVE_PROFILE = $previousProfile
+    $env:DPA_SYSTEM_SERVICE = $previousService
     Pop-Location
 }

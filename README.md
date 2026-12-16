@@ -2,6 +2,18 @@
 
 供网页登录使用的本机设备证明服务，采用 [MIT 许可证](LICENSE)。Rust 负责协议、HTTPS 和升级，macOS 通过 Swift 调用 CryptoKit 与 IOKit，Windows 通过系统 API 调用 TPM 和网卡接口。
 
+## Windows v0.1.6
+
+从 [Windows 发布页](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.6) 下载自签名测试安装包和对应的 SHA-256 校验文件。64 位 Windows 选 `x64`，32 位 Windows 选 `x86`，与浏览器位数无关。安装需要管理员权限，安装后由 Windows 服务自动启动，无需浏览器扩展。可在安装目录运行 `device-proof-agent.exe --check-running` 检查服务。
+
+此包内置配对公钥，供配套服务端联调。支持本机回环 HTTP 入口和内网 IPv4 的 HTTP 端口 `8012`、`19080`，站点须通过签名验证。固定站点列表为空，原有固定 HTTPS 入口不可用。已有固定站点配置的安装不能直接覆盖升级，请保留原配置和设备身份，先核对迁移方案。
+
+构建窗口版时，先用 `python3 -B browser/window.py deployment.json window.json` 生成公开配置。仅使用动态内网地址时将 `allowedOrigins` 设为空数组，指定 `privateHttpPorts`、登录路径和配对公钥。交叉打包命令为 `DPA_PACKAGE_CONFIG="$PWD/window.json" python3 packaging/sign-package.py windows --arch all`。
+
+## v0.1.0 旧版 HTTPS 直连说明
+
+下文仅适用于 [v0.1.0 的源码与安装包](https://github.com/yadasu-36/device-proof-agent/releases/tag/v0.1.0)。
+
 网页把服务端签名的短期挑战交给 `https://127.0.0.1:47321`。程序先验签，再用设备密钥签署挑战和硬件信息，最后用服务端专用公钥加密。网页只转交密文，无法从响应读取明文序列号、UUID 或 MAC。首次绑定和恢复需要本机确认。
 
 ## 安装

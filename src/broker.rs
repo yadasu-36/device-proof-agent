@@ -1,0 +1,565 @@
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+
+use crate::RequestWindow;
+use crate::native::{Host, MAX_FRAME, Request};
+use crate::platform::PlatformStore;
+
+#[cfg(windows)]
+#[path = "broker_windows.rs"]
+mod local;
+#[cfg(target_os = "macos")]
+#[path = "broker_macos.rs"]
+mod local;
+
+#[path = "window.rs"]
+mod window;
+
+const TIME_LIMIT: Duration = Duration::from_secs(14);
+const MAX_RESPONSE: usize = 128 * 1024;
+
+struct Server {
+    host: Host<PlatformStore>,
+    profile_hash: [u8; 32],
+    window: Mutex<RequestWindow>,
+    signing: Mutex<()>,
+}
+
+impl Server {
+    fn reply(&self, request: Request) -> Value {
+        let id = request.id;
+        let Ok(_guard) = self.signing.try_lock() else {
+            return json!({"id":id, "error":"busy"});
+        };
+        if !self.window.lock().is_ok_and(|mut window| window.accept()) {
+            return json!({"id":id, "error":"busy"});
+        }
+        match self.host.handle(request) {
+            Ok(data) => json!({"id":id, "data":data}),
+            Err(code) => json!({"id":id, "error":code}),
+        }
+    }
+}
+
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> io::Result<Vec<u8>> {
+    let size = stream.read_u32_le().await? as usize;
+    if !(1..=limit).contains(&size) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut frame = vec![0; size];
+    stream.read_exact(&mut frame).await?;
+    Ok(frame)
+}
+
+async fn process(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    server: Arc<Server>,
+) -> io::Result<()> {
+    let mut fingerprint = [0; 32];
+    stream.read_exact(&mut fingerprint).await?;
+    if fingerprint != server.profile_hash {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let request: Request = serde_json::from_slice(&read_frame(&mut stream, MAX_FRAME).await?)?;
+    // In window deployments the IPC channel is only for the installer self-check.
+    if server.host.window.is_some()
+        && !matches!(request.operation.as_str(), "health" | "capabilities")
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let data = tokio::task::spawn_blocking(move || server.reply(request)).await?;
+    let output = serde_json::to_vec(&data)?;
+    stream.write_u32_le(output.len() as u32).await?;
+    stream.write_all(&output).await?;
+    stream.flush().await?;
+    stream.read_u8().await?;
+    Ok(())
+}
+
+fn configured_server(profile: &str) -> Result<Arc<Server>, ()> {
+    Ok(Arc::new(Server {
+        host: Host::new(profile, PlatformStore)?,
+        profile_hash: Sha256::digest(profile).into(),
+        window: Mutex::new(RequestWindow {
+            started_at: Instant::now(),
+            request_count: 0,
+        }),
+        signing: Mutex::new(()),
+    }))
+}
+
+// The standalone development binary uses the logged-in user's keys and has
+// no system socket. Installed builds dispatch only through the service entry.
+#[tokio::main]
+pub(crate) async fn development_window(profile: &str) -> Result<(), ()> {
+    let server = configured_server(profile)?;
+    if server.host.window.is_none() || option_env!("DPA_SYSTEM_SERVICE") == Some("1") {
+        return Err(());
+    }
+    let socket = tokio::net::TcpListener::bind(window::ADDRESS)
+        .await
+        .map_err(|_| ())?;
+    axum::serve(socket, window::router(server))
+        .await
+        .map_err(|_| ())
+}
+
+#[tokio::main]
+pub async fn serve(profile: &str) -> Result<(), ()> {
+    let server = configured_server(profile)?;
+    let mut listener = local::Listener::open().map_err(|_| ())?;
+    let http = if server.host.window.is_some() {
+        let listener = tokio::net::TcpListener::bind(window::ADDRESS)
+            .await
+            .map_err(|_| ())?;
+        Some((listener, window::router(server.clone())))
+    } else {
+        None
+    };
+    let browser = async move {
+        match http {
+            Some((socket, app)) => axum::serve(socket, app).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(browser);
+    let capacity = Arc::new(Semaphore::new(16));
+    #[cfg(windows)]
+    crate::service::running().map_err(|_| ())?;
+    let stop = crate::shutdown_signal();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            _ = &mut stop => return Ok(()),
+            _ = &mut browser => return Err(()),
+            connection = listener.accept() => {
+                let stream = connection.map_err(|_| ())?;
+                let Ok(permit) = capacity.clone().try_acquire_owned() else {continue};
+                let service = server.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = timeout(TIME_LIMIT, process(stream, service)).await;
+                });
+            }
+        }
+    }
+}
+
+async fn exchange(profile: &str, frame: &[u8]) -> io::Result<Vec<u8>> {
+    let mut stream = local::connect().await?;
+    stream.write_all(&Sha256::digest(profile)).await?;
+    stream.write_u32_le(frame.len() as u32).await?;
+    stream.write_all(frame).await?;
+    stream.flush().await?;
+    let reply = read_frame(&mut stream, MAX_RESPONSE).await?;
+    stream.write_u8(1).await?;
+    Ok(reply)
+}
+
+fn forward(profile: &str, frame: &[u8]) -> Result<Vec<u8>, ()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| ())?;
+    runtime
+        .block_on(async { timeout(TIME_LIMIT, exchange(profile, frame)).await })
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
+fn check(profile: &str, host: &Host<PlatformStore>) -> Result<(), ()> {
+    // Only dynamic window profiles can lack fixed sites. This local IPC
+    // self-check requests health and capabilities without contacting a site.
+    let origin = host
+        .origins
+        .first()
+        .map(String::as_str)
+        .unwrap_or("http://localhost");
+    for operation in ["health", "capabilities"] {
+        let frame = serde_json::to_vec(&json!({
+            "id":1, "origin":origin, "operation":operation,
+            "deviceContext":URL_SAFE_NO_PAD.encode([0u8; 32])
+        }))
+        .map_err(|_| ())?;
+        let reply: Value = serde_json::from_slice(&forward(profile, &frame)?).map_err(|_| ())?;
+        let data = &reply["data"];
+        if operation == "health" {
+            if data["status"] != "running" || data["version"] != env!("CARGO_PKG_VERSION") {
+                return Err(());
+            }
+        } else if data["protocolVersion"] != 2
+            || data["firstBindRequiresConfirmation"] != false
+            || data["proofEncryption"] != "HPKE-P256-HKDF-SHA256-AES256GCM"
+            || data["deviceKeyStore"] == "unavailable"
+        {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn check_configuration(profile: &str) -> Result<(), ()> {
+    let options = <crate::Options as clap::Parser>::try_parse().map_err(|_| ())?;
+    if !options.check_config {
+        return Err(());
+    }
+    let current: Value = serde_json::from_str(profile).map_err(|_| ())?;
+    let read = |path: &std::path::Path| -> Result<Value, ()> {
+        let data = std::fs::read(path).map_err(|_| ())?;
+        if data.len() > MAX_FRAME {
+            return Err(());
+        }
+        serde_json::from_slice(&data).map_err(|_| ())
+    };
+    if read(&options.config.ok_or(())?)? != current {
+        return Err(());
+    }
+    if let Some(previous) = options.check_upgrade {
+        let old = read(&previous)?;
+        if old
+            == json!({"allowedOrigins":[], "challengePublicKey":"", "proofEncryptionPublicKey":""})
+        {
+            return Ok(());
+        }
+        if old["challengePublicKey"] != current["challengePublicKey"]
+            || old["proofEncryptionPublicKey"] != current["proofEncryptionPublicKey"]
+            || old
+                .get("environment")
+                .is_some_and(|value| value != &current["environment"])
+            || old["allowedOrigins"]
+                .as_array()
+                .ok_or(())?
+                .iter()
+                .any(|origin| {
+                    !current["allowedOrigins"]
+                        .as_array()
+                        .is_some_and(|sites| sites.contains(origin))
+                })
+        {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn write_registration(host: &Host<PlatformStore>) -> Result<(), ()> {
+    let executable = std::env::current_exe().map_err(|_| ())?;
+    let directory = executable.parent().ok_or(())?;
+    let output = directory.join("org.deviceproof.agent.json");
+    let data = json!({
+        "name":"org.deviceproof.agent",
+        "description":"Device Proof Agent",
+        "path":executable,
+        "type":"stdio",
+        "allowed_origins":host.extensions,
+    });
+    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|_| ())?;
+    serde_json::to_writer(&mut file, &data).map_err(|_| ())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(|_| ())?;
+    }
+    file.persist(output).map_err(|_| ())?;
+    Ok(())
+}
+
+pub fn entry(profile: &str) -> Result<(), ()> {
+    let host = Host::new(profile, PlatformStore)?;
+    let caller = std::env::args().nth(1).ok_or(())?;
+    match caller.as_str() {
+        "--check-native" if std::env::args().len() == 2 => return Ok(()),
+        "--config" => return check_configuration(profile),
+        "--write-registration" if host.window.is_none() => return write_registration(&host),
+        #[cfg(target_os = "macos")]
+        "--remove-legacy-tls" => return crate::transport::remove().map_err(|_| ()),
+        "--check-running" => return check(profile, &host),
+        #[cfg(windows)]
+        "--service" => return crate::service::dispatch().map_err(|_| ()),
+        #[cfg(target_os = "macos")]
+        "--system-agent" => return serve(profile),
+        _ if host.extensions.contains(&caller) => {}
+        _ => return Err(()),
+    }
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    loop {
+        let mut header = [0; 4];
+        if input.read(&mut header[..1]).map_err(|_| ())? == 0 {
+            return Ok(());
+        }
+        input.read_exact(&mut header[1..]).map_err(|_| ())?;
+        let size = u32::from_le_bytes(header) as usize;
+        if !(1..=MAX_FRAME).contains(&size) {
+            return Err(());
+        }
+        let mut frame = vec![0; size];
+        input.read_exact(&mut frame).map_err(|_| ())?;
+        let reply = forward(profile, &frame)?;
+        output
+            .write_all(&(reply.len() as u32).to_le_bytes())
+            .map_err(|_| ())?;
+        output.write_all(&reply).map_err(|_| ())?;
+        output.flush().map_err(|_| ())?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::ecdsa::SigningKey;
+    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::pkcs8::EncodePublicKey;
+
+    fn server(window: bool) -> Arc<Server> {
+        let public_key = || {
+            let signing = SigningKey::random(&mut OsRng);
+            URL_SAFE_NO_PAD.encode(
+                signing
+                    .verifying_key()
+                    .to_public_key_der()
+                    .unwrap()
+                    .as_bytes(),
+            )
+        };
+        let mut profile = json!({
+            "environment":"test", "challengePublicKey":public_key(), "proofEncryptionPublicKey":public_key()
+        });
+        if window {
+            profile["allowedOrigins"] = json!(["https://ncc.example.test"]);
+            profile["window"] = json!({"loginPaths":["/login.html"]});
+        } else {
+            profile["allowedOrigins"] = json!(["http://10.0.0.1:8012"]);
+            profile["extensionIds"] = json!(["abcdefghijklmnopabcdefghijklmnop"]);
+        }
+        let profile = profile.to_string();
+        Arc::new(Server {
+            host: Host::new(&profile, PlatformStore).unwrap(),
+            profile_hash: Sha256::digest(&profile).into(),
+            window: Mutex::new(RequestWindow {
+                started_at: Instant::now(),
+                request_count: 0,
+            }),
+            signing: Mutex::new(()),
+        })
+    }
+
+    #[tokio::test]
+    async fn window_requires_user_navigation_and_private_same_origin_requests() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let router = window::router(server(true));
+        for (destination, expected) in [
+            ("iframe", StatusCode::FORBIDDEN),
+            ("document", StatusCode::OK),
+        ] {
+            let req = Request::get("/verify")
+                .header("host", window::ADDRESS)
+                .header("sec-fetch-dest", destination)
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-user", "?1")
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                assert_eq!(response.headers()["x-frame-options"], "DENY");
+            }
+        }
+        let mut contexts = std::collections::HashSet::new();
+        for (origin, path, expected) in [
+            (
+                "https://ncc.example.test",
+                "/login.html",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "http://127.0.0.1:47322",
+                "/other.html",
+                StatusCode::FORBIDDEN,
+            ),
+            ("http://127.0.0.1:47322", "/login.html", StatusCode::OK),
+            ("http://127.0.0.1:47322", "/login.html", StatusCode::OK),
+        ] {
+            let body = json!({"origin":"https://ncc.example.test", "path":path});
+            let req = Request::post("/v2/start")
+                .header("host", window::ADDRESS)
+                .header("origin", origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected);
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin")
+            );
+            if expected == StatusCode::OK {
+                let bytes = to_bytes(response.into_body(), MAX_FRAME).await.unwrap();
+                let data: Value = serde_json::from_slice(&bytes).unwrap();
+                let digest = data["health"]["deviceContext"].as_str().unwrap();
+                assert_eq!(digest.len(), 43);
+                assert_ne!(data["handle"], digest);
+                assert!(contexts.insert(digest.to_owned()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_form_free_loopback_bridge_can_be_framed() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let app = window::router(server(true));
+        for (path, destination, expected) in [
+            ("/bridge", "document", StatusCode::FORBIDDEN),
+            ("/bridge", "iframe", StatusCode::OK),
+            ("/verify", "iframe", StatusCode::FORBIDDEN),
+            ("/verify", "document", StatusCode::OK),
+        ] {
+            let req = Request::get(path)
+                .header("host", window::ADDRESS)
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-dest", destination)
+                .header("sec-fetch-user", "?1")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(
+                    response.headers().contains_key("x-frame-options"),
+                    path == "/verify"
+                );
+                let bytes = to_bytes(response.into_body(), MAX_FRAME).await.unwrap();
+                let html = std::str::from_utf8(&bytes).unwrap();
+                assert!(!html.contains("<form") && !html.contains("<input"));
+                assert!(html.contains("/verify.js"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn window_withholds_credentials_until_the_paired_site_answers_once() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use p256::ecdsa::{Signature, signature::Signer};
+        use tower::ServiceExt;
+
+        let signer = SigningKey::random(&mut OsRng);
+        let recipient = SigningKey::random(&mut OsRng);
+        let export = |key: &SigningKey| {
+            URL_SAFE_NO_PAD.encode(key.verifying_key().to_public_key_der().unwrap().as_bytes())
+        };
+        // Only public key parsing is exercised in this test.
+        let login_key = rsa::RsaPublicKey::new(
+            (rsa::BigUint::from(1u8) << 2048) - rsa::BigUint::from(1u8),
+            rsa::BigUint::from(65537u32),
+        )
+        .unwrap();
+        let profile = json!({
+            "environment":"test", "allowedOrigins":[],
+            "challengePublicKey":export(&signer), "proofEncryptionPublicKey":export(&recipient),
+            "window":{
+                "loginPaths":["/login.html"], "privateHttpPorts":[8012],
+                "loginPublicKey":URL_SAFE_NO_PAD.encode(login_key.to_public_key_der().unwrap().as_bytes())
+            }
+        });
+        let server = configured_server(&profile.to_string()).unwrap();
+        let app = window::router(server);
+        let post = |path: &str, body: Value| {
+            let request = Request::post(path)
+                .header("host", window::ADDRESS)
+                .header("origin", "http://127.0.0.1:47322")
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        for site in [
+            "http://172.21.9.11:8012",
+            "http://localhost:4200",
+            "http://127.0.0.1:8012",
+            "http://[::1]:9200",
+        ] {
+            let begin = json!({"origin":site,"path":"/login.html"});
+            let denied = post("/v2/start", json!({"origin":site,"path":"/wrong.html"}))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            for valid in [false, true] {
+                let reply = post("/v2/start", begin.clone()).await.unwrap();
+                assert_eq!(reply.status(), StatusCode::OK);
+                let body = to_bytes(reply.into_body(), MAX_FRAME).await.unwrap();
+                let pending: Value = serde_json::from_slice(&body).unwrap();
+                assert!(pending.get("health").is_none() && pending.get("loginPublicKey").is_none());
+                let digest = pending["siteContext"].as_str().unwrap();
+                let message = format!("DPA-WINDOW-SITE-V1\0{site}\0/login.html\0{digest}");
+                let signature: Signature =
+                    if valid { &signer } else { &recipient }.sign(message.as_bytes());
+                let request = json!({"handle":pending["handle"],"signature":URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes())});
+                let reply = post("/v2/authorize", request.clone()).await.unwrap();
+                if valid {
+                    assert_eq!(reply.status(), StatusCode::OK);
+                    let body = to_bytes(reply.into_body(), MAX_FRAME).await.unwrap();
+                    let ready: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(ready["health"]["deviceContext"], digest);
+                    assert_eq!(ready["loginPublicKey"], profile["window"]["loginPublicKey"]);
+                } else {
+                    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+                }
+                let repeated = post("/v2/authorize", request).await.unwrap();
+                assert_eq!(repeated.status(), StatusCode::FORBIDDEN);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_matching_installation_can_use_local_channel() {
+        let server = server(false);
+        let (mut client, peer) = tokio::io::duplex(1024);
+        let task = tokio::spawn(process(peer, server.clone()));
+        client.write_all(&[0; 32]).await.unwrap();
+        assert!(task.await.unwrap().is_err());
+
+        for (origin, expected) in [
+            ("http://10.0.0.1:8012", "running"),
+            ("http://10.0.0.1:8013", "origin_denied"),
+        ] {
+            let (mut client, peer) = tokio::io::duplex(1024);
+            let task = tokio::spawn(process(peer, server.clone()));
+            let frame = serde_json::to_vec(&json!({
+                "id":7, "operation":"health", "origin":origin, "deviceContext":URL_SAFE_NO_PAD.encode([0u8;32])
+            })).unwrap();
+            client.write_all(&server.profile_hash).await.unwrap();
+            client.write_u32_le(frame.len() as u32).await.unwrap();
+            client.write_all(&frame).await.unwrap();
+            let reply: Value =
+                serde_json::from_slice(&read_frame(&mut client, MAX_RESPONSE).await.unwrap())
+                    .unwrap();
+            assert_eq!(reply["id"], 7);
+            assert_eq!(
+                reply["data"]["status"].as_str().or(reply["error"].as_str()),
+                Some(expected)
+            );
+            client.write_u8(1).await.unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
+}

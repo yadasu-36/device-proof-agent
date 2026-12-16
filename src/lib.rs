@@ -6,6 +6,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
+use rsa::traits::PublicKeyParts;
+use rsa::{BigUint, Pkcs1v15Sign, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -81,6 +83,10 @@ pub enum ChallengeAction {
 }
 
 impl ChallengeAction {
+    pub fn requires_confirmation(&self) -> bool {
+        matches!(self, Self::KeyRecovery)
+    }
+
     fn as_str(&self) -> &'static str {
         match self {
             Self::Login => "login",
@@ -104,6 +110,61 @@ pub struct DeviceProof {
     pub signature: String,
 }
 
+enum DevicePublicKey {
+    P256(VerifyingKey),
+    Rsa2048(RsaPublicKey),
+}
+
+impl DevicePublicKey {
+    fn decode(spki: &[u8], protection: &KeyProtection) -> Result<Self, ProofError> {
+        if spki.len() == 294 && *protection == KeyProtection::WindowsTpm2 {
+            let key =
+                RsaPublicKey::from_public_key_der(spki).map_err(|_| ProofError::InvalidProof)?;
+            if key.n().bits() != 2048 || key.e() != &BigUint::from(65537u32) {
+                return Err(ProofError::InvalidProof);
+            }
+            let canonical = key
+                .to_public_key_der()
+                .map_err(|_| ProofError::InvalidProof)?;
+            if canonical.as_bytes() != spki {
+                return Err(ProofError::InvalidProof);
+            }
+            return Ok(Self::Rsa2048(key));
+        }
+        if spki.len() != 91 {
+            return Err(ProofError::InvalidProof);
+        }
+        VerifyingKey::from_public_key_der(spki)
+            .map(Self::P256)
+            .map_err(|_| ProofError::InvalidProof)
+    }
+
+    fn algorithm(&self) -> &'static str {
+        match self {
+            Self::P256(_) => "ES256_DER",
+            Self::Rsa2048(_) => "RS256",
+        }
+    }
+
+    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), ProofError> {
+        match self {
+            Self::P256(key) => {
+                let signature =
+                    Signature::from_der(signature).map_err(|_| ProofError::InvalidProof)?;
+                key.verify(message, &signature)
+                    .map_err(|_| ProofError::InvalidProof)
+            }
+            Self::Rsa2048(key) => key
+                .verify(
+                    Pkcs1v15Sign::new::<Sha256>(),
+                    &Sha256::digest(message),
+                    signature,
+                )
+                .map_err(|_| ProofError::InvalidProof),
+        }
+    }
+}
+
 impl DeviceProof {
     pub fn verify_for(
         &self,
@@ -111,15 +172,25 @@ impl DeviceProof {
         trusted_device: &VerifyingKey,
         now: u64,
     ) -> Result<(), ProofError> {
-        validate_claims(expected, now)?;
-        let evidence = &self.payload;
         let public = trusted_device
             .to_public_key_der()
             .map_err(|_| ProofError::InvalidProof)?;
+        self.verify_for_spki(expected, public.as_bytes(), now)
+    }
+
+    pub fn verify_for_spki(
+        &self,
+        expected: &ChallengeClaims,
+        trusted_spki: &[u8],
+        now: u64,
+    ) -> Result<(), ProofError> {
+        validate_claims(expected, now)?;
+        let evidence = &self.payload;
+        let device_key = DevicePublicKey::decode(trusted_spki, &evidence.reported_key_protection)?;
         if &evidence.challenge != expected
-            || evidence.signature_algorithm != "ES256_DER"
-            || evidence.public_key_spki != URL_SAFE_NO_PAD.encode(public.as_bytes())
-            || evidence.device_id != hex(&Sha256::digest(public.as_bytes()))
+            || evidence.signature_algorithm != device_key.algorithm()
+            || evidence.public_key_spki != URL_SAFE_NO_PAD.encode(trusted_spki)
+            || evidence.device_id != hex(&Sha256::digest(trusted_spki))
         {
             return Err(ProofError::InvalidProof);
         }
@@ -128,10 +199,7 @@ impl DeviceProof {
         let signature = URL_SAFE_NO_PAD
             .decode(&self.signature)
             .map_err(|_| ProofError::InvalidProof)?;
-        let signature = Signature::from_der(&signature).map_err(|_| ProofError::InvalidProof)?;
-        trusted_device
-            .verify(&evidence.canonical_bytes(), &signature)
-            .map_err(|_| ProofError::InvalidProof)
+        device_key.verify(&evidence.canonical_bytes(), &signature)
     }
 }
 
@@ -216,13 +284,15 @@ impl MacAddressKind {
 pub enum KeyProtection {
     MacosSecureEnclave,
     WindowsTpm2,
+    WindowsLegacyCng,
 }
 
 impl KeyProtection {
-    fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::MacosSecureEnclave => "macos_secure_enclave",
             Self::WindowsTpm2 => "windows_tpm2",
+            Self::WindowsLegacyCng => "windows_legacy_cng",
         }
     }
 }
@@ -234,10 +304,10 @@ pub struct KeyIdentity {
 
 pub trait DeviceKeyStore: Send + Sync {
     fn confirm_user_action(&self, claims: &ChallengeClaims) -> Result<(), KeyStoreError> {
-        if claims.action == ChallengeAction::Login {
-            Ok(())
-        } else {
+        if claims.action.requires_confirmation() {
             Err(KeyStoreError::ConsentUiUnavailable)
+        } else {
+            Ok(())
         }
     }
 
@@ -276,7 +346,7 @@ pub enum ProofError {
     KeyStoreUnavailable,
     #[error("native confirmation UI is unavailable")]
     ConsentUnavailable,
-    #[error("user denied binding or recovery")]
+    #[error("user denied key recovery")]
     UserDenied,
     #[error("hardware snapshot is unavailable or invalid")]
     HardwareUnavailable,
@@ -284,6 +354,8 @@ pub enum ProofError {
 
 pub struct DeviceAgent<K> {
     allowed_origins: BTreeSet<String>,
+    private_http_ports: BTreeSet<u16>,
+    protocol_version: u8,
     server_challenge_key: VerifyingKey,
     key_store: K,
     consumed_challenges: Mutex<HashMap<String, u64>>,
@@ -295,16 +367,102 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
         server_challenge_key: VerifyingKey,
         key_store: K,
     ) -> Result<Self, ProofError> {
+        Self::configured(allowed_origins, server_challenge_key, key_store, 1, &[])
+    }
+
+    pub fn new_native(
+        allowed_origins: impl IntoIterator<Item = String>,
+        server_challenge_key: VerifyingKey,
+        key_store: K,
+    ) -> Result<Self, ProofError> {
+        Self::configured(allowed_origins, server_challenge_key, key_store, 2, &[])
+    }
+
+    /// Only the verification window can opt in to changing intranet addresses.
+    /// The signed challenge must still match the browser origin verbatim.
+    pub fn new_window(
+        allowed_origins: impl IntoIterator<Item = String>,
+        private_http_ports: &[u16],
+        server_challenge_key: VerifyingKey,
+        key_store: K,
+    ) -> Result<Self, ProofError> {
+        Self::configured(
+            allowed_origins,
+            server_challenge_key,
+            key_store,
+            2,
+            private_http_ports,
+        )
+    }
+
+    pub fn requires_site_proof(&self, origin: &str) -> bool {
+        let Some(url) = http_origin(origin) else {
+            return false;
+        };
+        // Loopback is a local development origin and follows the browser's
+        // actual serialized port. Intranet IPs remain limited to deployment
+        // ports explicitly enabled by the profile.
+        loopback_host(&url)
+            || (!self.private_http_ports.is_empty()
+                && self.private_http_ports.contains(&url.port().unwrap_or(80)))
+    }
+
+    pub fn accepts_origin(&self, origin: &str) -> bool {
+        self.allowed_origins.contains(origin) || self.requires_site_proof(origin)
+    }
+
+    pub fn verify_site(
+        &self,
+        origin: &str,
+        path: &str,
+        context: &str,
+        signature: &str,
+    ) -> Result<(), ProofError> {
+        if !self.requires_site_proof(origin) {
+            return Err(ProofError::OriginDenied);
+        }
+        let message = format!("DPA-WINDOW-SITE-V1\0{origin}\0{path}\0{context}");
+        self.verify_server_signature(message.as_bytes(), signature)
+    }
+
+    fn verify_server_signature(&self, message: &[u8], encoded: &str) -> Result<(), ProofError> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| ProofError::InvalidServerSignature)?;
+        let signature =
+            Signature::from_der(&bytes).map_err(|_| ProofError::InvalidServerSignature)?;
+        self.server_challenge_key
+            .verify(message, &signature)
+            .map_err(|_| ProofError::InvalidServerSignature)
+    }
+
+    fn configured(
+        allowed_origins: impl IntoIterator<Item = String>,
+        server_challenge_key: VerifyingKey,
+        key_store: K,
+        protocol_version: u8,
+        private_http_ports: &[u16],
+    ) -> Result<Self, ProofError> {
         let allowed_origins: BTreeSet<String> = allowed_origins.into_iter().collect();
-        if allowed_origins.is_empty()
-            || allowed_origins
-                .iter()
-                .any(|origin| !is_allowed_origin_format(origin))
+        let mut ports = BTreeSet::new();
+        for &port in private_http_ports {
+            if port == 0 || !ports.insert(port) {
+                return Err(ProofError::OriginDenied);
+            }
+        }
+        if (allowed_origins.is_empty() && ports.is_empty())
+            || allowed_origins.iter().any(|origin| {
+                // Never let fixed registration skip the loopback site signature.
+                !valid_origin_for(protocol_version, origin)
+                    || http_origin(origin).is_some_and(|url| loopback_host(&url))
+            })
         {
             return Err(ProofError::OriginDenied);
         }
         Ok(Self {
             allowed_origins,
+            private_http_ports: ports,
+            protocol_version,
             server_challenge_key,
             key_store,
             consumed_challenges: Mutex::new(HashMap::new()),
@@ -317,30 +475,30 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
         challenge: &SignedChallenge,
         now: impl Fn() -> u64,
     ) -> Result<DeviceProof, ProofError> {
-        if !self.allowed_origins.contains(request_origin)
+        if !self.accepts_origin(request_origin)
             || challenge.claims.origin != request_origin
+            || challenge.claims.protocol_version != self.protocol_version
         {
             return Err(ProofError::OriginDenied);
         }
         let started_at = now();
         validate_claims(&challenge.claims, started_at)?;
-        let signature_bytes = URL_SAFE_NO_PAD
-            .decode(&challenge.server_signature)
-            .map_err(|_| ProofError::InvalidServerSignature)?;
-        let signature = Signature::from_der(&signature_bytes)
-            .map_err(|_| ProofError::InvalidServerSignature)?;
-        self.server_challenge_key
-            .verify(&challenge.claims.canonical_bytes(), &signature)
-            .map_err(|_| ProofError::InvalidServerSignature)?;
+        self.verify_server_signature(
+            &challenge.claims.canonical_bytes(),
+            &challenge.server_signature,
+        )?;
         self.consume_challenge(&challenge.claims, started_at)?;
-        self.key_store
-            .confirm_user_action(&challenge.claims)
-            .map_err(map_consent_error)?;
+        if challenge.claims.action.requires_confirmation() {
+            self.key_store
+                .confirm_user_action(&challenge.claims)
+                .map_err(map_consent_error)?;
+            validate_claims(&challenge.claims, now())?;
+        }
         let identity = self
             .key_store
             .identity(&challenge.claims.action)
             .map_err(|_| ProofError::KeyStoreUnavailable)?;
-        let device_key = VerifyingKey::from_public_key_der(&identity.public_key_spki)
+        let device_key = DevicePublicKey::decode(&identity.public_key_spki, &identity.protection)
             .map_err(|_| ProofError::KeyStoreUnavailable)?;
         let hardware = self
             .key_store
@@ -354,7 +512,7 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
             challenge: challenge.claims.clone(),
             device_id: hex(&Sha256::digest(&identity.public_key_spki)),
             public_key_spki: URL_SAFE_NO_PAD.encode(&identity.public_key_spki),
-            signature_algorithm: "ES256_DER".to_owned(),
+            signature_algorithm: device_key.algorithm().to_owned(),
             reported_key_protection: identity.protection,
             hardware,
         };
@@ -363,10 +521,8 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
             .key_store
             .sign_device_proof(&message)
             .map_err(|_| ProofError::KeyStoreUnavailable)?;
-        let signature =
-            Signature::from_der(&signature_bytes).map_err(|_| ProofError::KeyStoreUnavailable)?;
         device_key
-            .verify(&message, &signature)
+            .verify(&message, &signature_bytes)
             .map_err(|_| ProofError::KeyStoreUnavailable)?;
         validate_claims(&challenge.claims, now())?;
         Ok(DeviceProof {
@@ -413,14 +569,23 @@ fn validate_claims(claims: &ChallengeClaims, now: u64) -> Result<(), ProofError>
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         });
-    if claims.protocol_version != 1
+    let valid_nonce = match claims.protocol_version {
+        1 => (32..=64).contains(&nonce.len()),
+        // Server randomness followed by the browser's 32-byte document binding.
+        2 => {
+            nonce.len() == 64
+                && !claims.action.requires_confirmation()
+                && claims.expires_at.saturating_sub(claims.issued_at) <= 90
+        }
+        _ => false,
+    };
+    if !valid_nonce
         || !bounded_text(&claims.challenge_id, 128)
         || !bounded_text(&claims.transaction_id, 128)
         || !bounded_text(&claims.account_display, 256)
         || !hashes_valid
-        || !(32..=64).contains(&nonce.len())
         || claims.origin.len() > 512
-        || !is_allowed_origin_format(&claims.origin)
+        || !valid_origin_for(claims.protocol_version, &claims.origin)
         || claims.issued_at > now.saturating_add(CLOCK_SKEW_SECONDS)
         || claims.expires_at <= now
         || claims.expires_at <= claims.issued_at
@@ -436,9 +601,8 @@ fn validate_protection(
     hardware: &HardwareSnapshot,
 ) -> Result<(), ProofError> {
     match (protection, hardware.platform.as_str()) {
-        (KeyProtection::MacosSecureEnclave, "macos") | (KeyProtection::WindowsTpm2, "windows") => {
-            Ok(())
-        }
+        (KeyProtection::MacosSecureEnclave, "macos")
+        | (KeyProtection::WindowsTpm2 | KeyProtection::WindowsLegacyCng, "windows") => Ok(()),
         _ => Err(ProofError::HardwareUnavailable),
     }
 }
@@ -513,6 +677,39 @@ pub fn is_allowed_origin_format(origin: &str) -> bool {
         && url.fragment().is_none()
 }
 
+fn loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    }
+}
+
+// Use the browser's serialized origin. Do not resolve arbitrary hostnames to
+// decide whether a site is local, or accept aliases with a different spelling.
+fn http_origin(origin: &str) -> Option<Url> {
+    if origin.len() > 512 || !origin.starts_with("http://") {
+        return None;
+    }
+    let url = Url::parse(origin).ok()?;
+    if url.port() == Some(0) || url.origin().ascii_serialization() != origin {
+        return None;
+    }
+    let intranet = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_private());
+    (intranet || loopback_host(&url)).then_some(url)
+}
+
+fn valid_origin_for(version: u8, origin: &str) -> bool {
+    match version {
+        1 => is_allowed_origin_format(origin),
+        2 if origin.len() <= 512 => {
+            is_allowed_origin_format(origin) || http_origin(origin).is_some()
+        }
+        _ => false,
+    }
+}
+
 fn push_field(target: &mut Vec<u8>, field: &[u8]) {
     target.extend_from_slice(&(field.len() as u32).to_be_bytes());
     target.extend_from_slice(field);
@@ -554,6 +751,11 @@ mod tests {
     }
 
     impl DeviceKeyStore for TestKeyStore {
+        fn confirm_user_action(&self, claims: &ChallengeClaims) -> Result<(), KeyStoreError> {
+            assert_eq!(claims.action, ChallengeAction::KeyRecovery);
+            Err(KeyStoreError::ConsentUiUnavailable)
+        }
+
         fn identity(&self, _action: &ChallengeAction) -> Result<KeyIdentity, KeyStoreError> {
             let document = test_device_key()
                 .verifying_key()
@@ -630,6 +832,151 @@ mod tests {
             TestKeyStore,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_dynamic_windows_can_omit_fixed_origins() {
+        let key = *test_server_key().verifying_key();
+        assert!(DeviceAgent::new([], key, TestKeyStore).is_err());
+        assert!(DeviceAgent::new_native([], key, TestKeyStore).is_err());
+        assert!(DeviceAgent::new_window([], &[], key, TestKeyStore).is_err());
+        assert!(DeviceAgent::new_window([], &[0], key, TestKeyStore).is_err());
+        assert!(DeviceAgent::new_window([], &[8012, 8012], key, TestKeyStore).is_err());
+
+        let window = DeviceAgent::new_window([], &[8012, 19080], key, TestKeyStore).unwrap();
+        for site in [
+            "http://localhost:5173",
+            "http://10.0.0.1:8012",
+            "http://172.19.1.2:19080",
+        ] {
+            assert!(window.accepts_origin(site));
+            assert!(window.requires_site_proof(site));
+        }
+        assert!(!window.accepts_origin("http://10.0.0.1:8013"));
+        assert!(!window.accepts_origin("https://login.example.test"));
+    }
+
+    #[test]
+    fn private_http_is_opt_in_and_site_signatures_are_window_specific() {
+        let server = test_server_key();
+        let fixed = ["https://login.example.test".to_owned()];
+        let window = DeviceAgent::new_window(
+            fixed.clone(),
+            &[80, 8012],
+            *server.verifying_key(),
+            TestKeyStore,
+        )
+        .unwrap();
+        let native =
+            DeviceAgent::new_native(fixed.clone(), *server.verifying_key(), TestKeyStore).unwrap();
+        let context = URL_SAFE_NO_PAD.encode([23; 32]);
+        let path = "/nccloud/resources/uap/rbac/login/main/index.html";
+        for site in [
+            "http://10.22.0.8:8012",
+            "http://172.16.20.7:8012",
+            "http://172.31.2.99:8012",
+            "http://192.168.27.8",
+        ] {
+            assert!(window.requires_site_proof(site));
+            assert!(!native.accepts_origin(site));
+            let message = format!("DPA-WINDOW-SITE-V1\0{site}\0{path}\0{context}");
+            let signature: Signature = server.sign(message.as_bytes());
+            let encoded = URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes());
+            window.verify_site(site, path, &context, &encoded).unwrap();
+            assert!(
+                window
+                    .verify_site(site, "/other", &context, &encoded)
+                    .is_err()
+            );
+            assert!(window.verify_site(site, path, "other", &encoded).is_err());
+            assert!(
+                window
+                    .verify_site("http://10.3.2.1:8012", path, &context, &encoded)
+                    .is_err()
+            );
+        }
+        for invalid in [
+            "http://10.0.0.1:8013",
+            "http://10.0.0.1:80",
+            "http://10.0.0.1:8012/",
+            "http://10.0.0.1.example.test:8012",
+            "http://172.15.0.1:8012",
+            "http://172.32.0.1:8012",
+            "http://169.254.1.1:8012",
+            "http://8.8.8.8:8012",
+            "http://0x0a000001:8012",
+            "https://192.168.27.8:8012",
+        ] {
+            assert!(!window.accepts_origin(invalid), "{invalid}");
+        }
+        assert!(window.accepts_origin(&fixed[0]));
+        assert!(!window.requires_site_proof(&fixed[0]));
+    }
+
+    #[test]
+    fn loopback_uses_the_actual_port_and_requires_an_exact_site_signature() {
+        let server = test_server_key();
+        let window = DeviceAgent::new_window(
+            ["https://login.example.test".to_owned()],
+            &[19080],
+            *server.verifying_key(),
+            TestKeyStore,
+        )
+        .unwrap();
+        let ip = "http://127.0.0.1:8012";
+        let name = "http://localhost:8012";
+        let loopback_only = DeviceAgent::new_window(
+            ["https://login.example.test".to_owned()],
+            &[],
+            *server.verifying_key(),
+            TestKeyStore,
+        )
+        .unwrap();
+        for site in [
+            ip,
+            name,
+            "http://localhost",
+            "http://127.2.3.4:3100",
+            "http://[::1]:9100",
+            "http://localhost:5173",
+        ] {
+            assert!(loopback_only.accepts_origin(site));
+            assert!(window.requires_site_proof(site));
+            assert!(
+                DeviceAgent::new_native([site.to_owned()], *server.verifying_key(), TestKeyStore)
+                    .is_err()
+            );
+            let message = format!("DPA-WINDOW-SITE-V1\0{site}\0/login.html\0context");
+            let signature: Signature = server.sign(message.as_bytes());
+            let encoded = URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes());
+            window
+                .verify_site(site, "/login.html", "context", &encoded)
+                .unwrap();
+            assert!(
+                window
+                    .verify_site("http://localhost:9377", "/login.html", "context", &encoded)
+                    .is_err()
+            );
+            let other = if site == ip { name } else { ip };
+            assert!(
+                window
+                    .verify_site(other, "/login.html", "context", &encoded)
+                    .is_err()
+            );
+        }
+        for invalid in [
+            "http://127.0.0.1.example.test:8012",
+            "http://127.1:8012",
+            "http://localhost.:8012",
+            "http://localhost.example.test:8012",
+            "http://localhost:0",
+            "http://[::2]:8012",
+            "http://localhost:65536",
+            "http://localhost:8012/",
+            "http://10.0.0.1:8012",
+        ] {
+            assert!(!window.accepts_origin(invalid), "{invalid}");
+        }
     }
 
     #[test]
@@ -852,13 +1199,48 @@ mod tests {
     }
 
     #[test]
-    fn refuses_first_bind_and_recovery_without_native_confirmation() {
-        for action in [ChallengeAction::FirstBind, ChallengeAction::KeyRecovery] {
+    fn first_bind_automatically_proves_both_login_modes_without_a_confirmation_ui() {
+        for mode in [LoginMode::Password, LoginMode::LinkQr] {
+            let agent = agent();
+            let mut request = challenge(ChallengeAction::FirstBind);
+            request.claims.login_mode = mode;
+            sign_challenge(&mut request);
+            let proof = agent
+                .prove(&request.claims.origin, &request, || 150)
+                .unwrap();
+            let secret = recipient_secret();
+            let sealed =
+                envelope::SealedProof::encrypt(&proof, &secret.public_key().into()).unwrap();
             assert_eq!(
-                agent().prove("https://login.example.test", &challenge(action), || 150),
-                Err(ProofError::ConsentUnavailable)
+                sealed
+                    .open_for_enrollment(&secret, &request.claims, 150)
+                    .unwrap(),
+                proof
+            );
+            assert_eq!(
+                agent.prove(&request.claims.origin, &request, || 150),
+                Err(ProofError::ChallengeReplayed)
             );
         }
+    }
+
+    #[test]
+    fn cannot_turn_an_existing_login_into_automatic_enrollment() {
+        let mut request = challenge(ChallengeAction::Login);
+        request.claims.action = ChallengeAction::FirstBind;
+        assert_eq!(
+            agent().prove(&request.claims.origin, &request, || 150),
+            Err(ProofError::InvalidServerSignature)
+        );
+    }
+
+    #[test]
+    fn recovery_still_requires_native_confirmation() {
+        let request = challenge(ChallengeAction::KeyRecovery);
+        assert_eq!(
+            agent().prove(&request.claims.origin, &request, || 150),
+            Err(ProofError::ConsentUnavailable)
+        );
     }
 
     #[test]

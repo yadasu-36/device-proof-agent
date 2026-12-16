@@ -5,7 +5,7 @@ use hpke::kdf::HkdfSha256;
 use hpke::kem::DhP256HkdfSha256;
 use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use p256::ecdsa::VerifyingKey;
-use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
+use p256::pkcs8::EncodePublicKey;
 use rand_core::{OsRng, TryRngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -61,8 +61,21 @@ impl SealedProof {
         trusted_device: &VerifyingKey,
         now: u64,
     ) -> Result<DeviceProof, ProofError> {
+        let spki = trusted_device
+            .to_public_key_der()
+            .map_err(|_| ProofError::InvalidProof)?;
+        self.open_and_verify_spki(recipient, expected, spki.as_bytes(), now)
+    }
+
+    pub fn open_and_verify_spki(
+        &self,
+        recipient: &p256::SecretKey,
+        expected: &ChallengeClaims,
+        trusted_spki: &[u8],
+        now: u64,
+    ) -> Result<DeviceProof, ProofError> {
         let proof = self.decrypt(recipient, expected, now)?;
-        proof.verify_for(expected, trusted_device, now)?;
+        proof.verify_for_spki(expected, trusted_spki, now)?;
         Ok(proof)
     }
 
@@ -79,9 +92,7 @@ impl SealedProof {
         let spki = URL_SAFE_NO_PAD
             .decode(&proof.payload.public_key_spki)
             .map_err(|_| ProofError::InvalidProof)?;
-        let candidate =
-            VerifyingKey::from_public_key_der(&spki).map_err(|_| ProofError::InvalidProof)?;
-        proof.verify_for(expected, &candidate, now)?;
+        proof.verify_for_spki(expected, &spki, now)?;
         Ok(proof)
     }
 

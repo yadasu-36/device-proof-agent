@@ -33,7 +33,17 @@ fn new_key() -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
 }
 
 fn load_key(create: bool) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
-    let entry = crate::transport::credential_for("org.deviceproof.agent.signing", "enclave-v1")
+    // The standalone development window has its own signing identity and must
+    // not prompt for access to a key owned by a different development binary.
+    let service = if option_env!("DPA_SYSTEM_SERVICE") != Some("1")
+        && std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new("--development-window"))
+    {
+        "org.deviceproof.agent.dev.window.signing"
+    } else {
+        "org.deviceproof.agent.signing"
+    };
+    let entry = crate::transport::credential_for(service, "enclave-v1")
         .map_err(|_| KeyStoreError::Unavailable)?;
     match entry.get_secret() {
         Ok(wrapped) => Ok(Zeroizing::new(wrapped)),
@@ -142,7 +152,12 @@ mod tests {
             TemporaryEnclave(wrapped),
         )
         .unwrap();
-        for login_mode in [LoginMode::Password, LoginMode::LinkQr] {
+        for (login_mode, action) in [
+            (LoginMode::Password, ChallengeAction::FirstBind),
+            (LoginMode::LinkQr, ChallengeAction::Login),
+            (LoginMode::LinkQr, ChallengeAction::FirstBind),
+            (LoginMode::Password, ChallengeAction::Login),
+        ] {
             let mut nonce = [0; 32];
             OsRng.fill_bytes(&mut nonce);
             let now = crate::unix_time();
@@ -154,7 +169,7 @@ mod tests {
                 proof_key_hash: recipient_hash(&public).unwrap(),
                 account_display: "00001234".into(),
                 login_mode,
-                action: ChallengeAction::Login,
+                action,
                 nonce: URL_SAFE_NO_PAD.encode(nonce),
                 origin: origin.into(),
                 issued_at: now,
