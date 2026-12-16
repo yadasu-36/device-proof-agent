@@ -463,7 +463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_form_free_loopback_bridge_can_be_framed() {
+    async fn only_the_form_free_signed_site_bridge_can_be_framed() {
         use axum::body::{Body, to_bytes};
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;

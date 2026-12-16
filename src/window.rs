@@ -1,5 +1,5 @@
-//! JSON endpoints are same-origin only. The form-free bridge is exclusively
-//! for loopback parents. Remote sites still use an isolated top-level document.
+//! JSON endpoints are same-origin only. The form-free bridge requires a signed
+//! site challenge for both loopback and private HTTP parents.
 use super::Server;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -114,8 +114,8 @@ async fn guard(request: Request, next: Next) -> Response {
         };
         log::fail(operation, code);
     }
-    // /bridge contains no controls, credentials or secrets. It checks the
-    // immediate top-level sender's exact loopback origin before starting.
+    // The bridge checks the top-level sender. The paired server must sign the
+    // exact browser origin, login path and one-time context before it can proceed.
     let policy = if bridge {
         "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors http:; form-action 'none'"
     } else {

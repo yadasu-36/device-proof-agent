@@ -7,15 +7,51 @@
     const close = () => {
         if (!bridge) window.close();
     };
-    const site = decodeURIComponent(location.hash.slice(1));
-    if (!parent || parent !== parent.top || !window.isSecureContext ||
-        !/^https?:\/\//.test(site) || new URL(site).origin !== site) return close();
+    function parseIpv4(hostname) {
+        const parts = hostname.split('.');
+        if (parts.length !== 4) return null;
+        const octets = [];
+        for (const part of parts) {
+            if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
+            const value = Number(part);
+            if (value > 255) return null;
+            octets.push(value);
+        }
+        return octets;
+    }
+    function isLoopbackHost(hostname) {
+        if (hostname === 'localhost' || hostname === '[::1]') return true;
+        const octets = parseIpv4(hostname);
+        return octets !== null && octets[0] === 127;
+    }
+    function isPrivateLanIpv4(hostname) {
+        const octets = parseIpv4(hostname);
+        if (!octets) return false;
+        const [a, b] = octets;
+        return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    }
+    let site;
+    let parsed;
+    try {
+        site = decodeURIComponent(location.hash.slice(1));
+        parsed = new URL(site);
+    } catch (_) {
+        return close();
+    }
+    if (!parent || parent !== parent.top || !/^https?:\/\//.test(site) || parsed.origin !== site) return close();
     if (bridge) {
-        const {protocol, hostname} = new URL(site);
-        const loopback = hostname === 'localhost' || hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(hostname);
-        if (window === window.top || protocol !== 'http:' || !loopback) return;
-    } else if (window !== window.top) {
-        return;
+        const selfLoopback = location.protocol === 'http:' && isLoopbackHost(location.hostname);
+        const loopbackParent = parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname);
+        const privateLanParent = selfLoopback && parsed.protocol === 'http:' && isPrivateLanIpv4(parsed.hostname);
+        if (window === window.top || parent !== window.top) return;
+        if (loopbackParent) {
+            if (!window.isSecureContext) return;
+        } else if (!privateLanParent) {
+            return;
+        }
+    } else {
+        if (window !== window.top) return;
+        if (!window.isSecureContext) return close();
     }
     let port;
     let session;
