@@ -17,6 +17,8 @@ CERTIFICATE = Path(__file__).with_name("publisher.pem")
 SERVICE = b"org.deviceproof.agent.publisher.v1"
 ACCOUNT = b"release"
 DOMAIN = b"DeviceProofAgent/download/v1\0"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+VERSION_PATTERN = r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
 
 
 def keychain(new_record=None):
@@ -91,12 +93,23 @@ def open_publisher(directory):
     return password.decode("ascii")
 
 
-def write_manifest(package):
-    match = re.fullmatch(r"DeviceProofAgent-(\d+\.\d+\.\d+)-(windows\.exe|macos-universal2\.pkg)", package.name)
+def project_version():
+    cargo_toml = (PROJECT_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version = "([^"]+)"$', cargo_toml, re.MULTILINE)
+    if not match or not re.fullmatch(VERSION_PATTERN, match.group(1), re.ASCII):
+        raise ValueError("Expected a numeric version in Cargo.toml")
+    return match.group(1)
+
+
+def write_manifest(package, version=None):
+    version = version or project_version()
+    if not re.fullmatch(VERSION_PATTERN, version, re.ASCII):
+        raise ValueError("Expected a numeric release version")
+    match = re.fullmatch(r"DeviceProofAgent-(windows-latest\.exe|macos-latest\.pkg)", package.name)
     if not match or not package.is_file() or package.is_symlink():
-        raise ValueError("Expected a versioned Windows or macOS universal package")
-    version, suffix = match.groups()
-    system = "windows" if suffix == "windows.exe" else "macos"
+        raise ValueError("Expected a latest Windows or macOS universal package")
+    suffix = match.group(1)
+    system = "windows" if suffix == "windows-latest.exe" else "macos"
     content = package.read_bytes()
     digest = hashlib.sha256(content).hexdigest()
     if not content or package.with_name(package.name + ".sha256").read_text().split() != [digest, package.name]:
@@ -132,11 +145,13 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("initialize")
     commands.add_parser("public-key")
-    commands.add_parser("manifest").add_argument("package", type=Path)
+    manifest = commands.add_parser("manifest")
+    manifest.add_argument("package", type=Path)
+    manifest.add_argument("version", nargs="?")
     options = parser.parse_args()
     if options.action == "initialize":
         initialize()
     elif options.action == "public-key":
         print(public_key().decode("ascii"), end="")
     else:
-        write_manifest(options.package)
+        write_manifest(options.package, options.version)

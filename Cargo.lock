@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "device-proof-agent"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "aes-gcm",
  "axum",

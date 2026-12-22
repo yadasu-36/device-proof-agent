@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 PUBLISHER = ROOT / "packaging/publisher.pem"
 DOMAIN = b"DeviceProofAgent/download/v1\0"
-SUFFIXES = {"macos": "macos-universal2.pkg", "windows": "windows.exe"}
+SUFFIXES = {"macos": "macos-latest.pkg", "windows": "windows-latest.exe"}
 CERTIFICATES = ["DeviceProofAgent-macOS-Publisher.cer", "DeviceProofAgent-macos-Installer.cer",
                 "DeviceProofAgent-windows-Installer.cer"]
 
@@ -23,7 +23,7 @@ def names(version):
         raise ValueError("Expected a numeric release version")
     files = set(CERTIFICATES)
     for system, suffix in SUFFIXES.items():
-        package = f"DeviceProofAgent-{version}-{suffix}"
+        package = f"DeviceProofAgent-{suffix}"
         files.update([package, package + ".sha256", f"DeviceProofAgent-{system}.json"])
     return files
 
@@ -55,7 +55,7 @@ def verify(folder, version):
         public = Path(tmp, "public.pem")
         public.write_bytes(subprocess.check_output(["openssl", "x509", "-in", PUBLISHER, "-pubkey", "-noout"]))
         for system, suffix in SUFFIXES.items():
-            package = folder / f"DeviceProofAgent-{version}-{suffix}"
+            package = folder / f"DeviceProofAgent-{suffix}"
             digest = check_package(folder, package.name)
             envelope = json.loads((folder / f"DeviceProofAgent-{system}.json").read_bytes())
             if set(envelope) != {"payload", "signature"}:

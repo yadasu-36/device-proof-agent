@@ -5,7 +5,7 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'
 $homeDir = Join-Path $env:ProgramFiles 'Device Proof Agent'
 $agentPath = Join-Path $homeDir 'device-proof-agent.exe'
 $logDir = Join-Path $homeDir 'Logs'
-$installer = (Resolve-Path "verified/DeviceProofAgent-$env:VERSION-windows.exe").Path
+$installer = (Resolve-Path 'verified/DeviceProofAgent-windows-latest.exe').Path
 if ((Get-FileHash $installer).Hash -ne $env:WINDOWS_SHA256) { throw 'Unexpected installer digest' }
 if (Test-Path $homeDir) { throw 'Test requires a clean runner' }
 function Invoke-TestProgram([string] $program, [string] $options) {

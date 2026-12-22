@@ -61,11 +61,11 @@ def bundle_windows(source, directory, password):
         run(["osslsigncode", "verify", "-CAfile", trusted, "-in", installer], stdout=subprocess.PIPE)
         inputs.append(f"-D{arch.upper()}_INSTALLER={installer}")
 
-    bundle = directory / f"DeviceProofAgent-{version}-windows.exe"
+    bundle = directory / "DeviceProofAgent-windows-latest.exe"
     run(["makensis", "-V2", f"-DAPP_VERSION={version}", *inputs, f"-DOUTPUT_FILE={bundle}",
          ROOT / "packaging/windows/universal.nsi"], cwd=ROOT)
     publish_windows_file(bundle, directory, password)
-    write_manifest(DIST / bundle.name)
+    write_manifest(DIST / bundle.name, version)
     if source != DIST:
         (DIST / certificate.name).write_bytes(certificate.read_bytes())
 

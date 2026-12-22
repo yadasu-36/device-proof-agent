@@ -136,7 +136,7 @@ fi
 chmod 755 "$install_dir/bin/device-proof-agent" "$install_dir/Uninstall Device Proof Agent.command" "$staging_dir/scripts/preinstall" "$staging_dir/scripts/postinstall"
 /usr/bin/plutil -lint "$payload_dir/Library/LaunchDaemons/org.deviceproof.agent.plist"
 /usr/bin/pkgbuild --root "$payload_dir" --scripts "$staging_dir/scripts" --ownership recommended --install-location / --identifier org.deviceproof.agent --version "$package_version" "$staging_dir/unsigned.pkg"
-package_path="$output_dir/DeviceProofAgent-$package_version-macos-$package_arch.pkg"
+package_path="$output_dir/DeviceProofAgent-macos-latest.pkg"
 if [[ "$release" != 1 && "${DPA_LOCAL_TEST:-0}" == 1 ]]; then
     echo "Local test only. The outer installer is unsigned." >&2
     cp "$staging_dir/unsigned.pkg" "$package_path"

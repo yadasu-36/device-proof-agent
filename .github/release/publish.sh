@@ -12,8 +12,8 @@ release_is_current() {
 release_is_current
 python3 .github/release/assets.py "$VERSION" verified
 if [[ "$EXISTING" == false ]]; then
-    mac="DeviceProofAgent-$VERSION-macos-universal2.pkg"
-    win="DeviceProofAgent-$VERSION-windows.exe"
+    mac="DeviceProofAgent-macos-latest.pkg"
+    win="DeviceProofAgent-windows-latest.exe"
     base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
     download="$base/releases/download/$TAG"
     cat > "$RUNNER_TEMP/notes.md" <<NOTES
@@ -39,7 +39,7 @@ published=$(gh release view "$TAG" --json publishedAt --jq .publishedAt)
 gh release download "$TAG" --dir published
 diff -qr verified published
 
-# Never overwrite a versioned package. A retry after a partial publication
+# Never overwrite a published package. A retry after a partial publication
 # can restore missing aliases only after the original bytes have been verified.
 oras="$RUNNER_TEMP/oras"
 auth=(--username "$GITHUB_ACTOR" --password-stdin)

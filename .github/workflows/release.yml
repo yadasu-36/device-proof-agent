@@ -100,7 +100,7 @@ jobs:
           else
             python3 .github/release/assets.py "$VERSION" verified
           fi
-          win="verified/DeviceProofAgent-$VERSION-windows.exe"
+          win="verified/DeviceProofAgent-windows-latest.exe"
           osslsigncode verify -CAfile packaging/publisher.pem -in "$win"
           echo "windows_sha256=$(shasum -a 256 "$win" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           bash .github/release/verify-macos.sh

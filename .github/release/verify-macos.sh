@@ -5,7 +5,7 @@ set -euo pipefail
     exit 1
 }
 trap 'echo "::error::Mac package verification failed on line $LINENO"' ERR
-pkg="verified/DeviceProofAgent-$VERSION-macos-universal2.pkg"
+pkg="verified/DeviceProofAgent-macos-latest.pkg"
 "$DPA_RCODESIGN" print-signature-info "$pkg" > "$RUNNER_TEMP/signature.txt"
 for field in checksum_verifies rsa_signature_verifies cms_signature_verifies; do
     grep -Eq "^[[:space:]]+$field: true$" "$RUNNER_TEMP/signature.txt"

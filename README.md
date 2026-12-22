@@ -2,7 +2,7 @@
 
 供网页登录使用的本机设备证明服务，采用 [MIT 许可证](LICENSE)。Rust 负责协议、HTTPS 和升级，macOS 通过 Swift 调用 CryptoKit 与 IOKit，Windows 通过系统 API 调用 TPM 和网卡接口。
 
-0.1.14 配合新版 NCC 登录页，内网 HTTP 登录只在原页显示验证进度。使用账号密码或确认扫码后，浏览器通过本机的无界面验证页接入设备服务。请在运行浏览器的电脑上安装或覆盖升级组件，旧组件无法处理内网登录页发起的页内验证。无需导入 IP 或端口表。
+0.1.15 配合新版 NCC 登录页，内网 HTTP 登录只在原页显示验证进度。使用账号密码或确认扫码后，浏览器通过本机的无界面验证页接入设备服务。请在运行浏览器的电脑上安装或覆盖升级组件，旧组件无法处理内网登录页发起的页内验证。无需导入 IP 或端口表。
 
 服务先核对站点和签名挑战，再用本机密钥签署硬件信息并加密。网页只转交加密结果。有效登录挑战可以在新电脑上初始化本机身份，账号绑定仍需用户在 NCC 确认并由服务端核验。设备码来自设备公钥摘要，网卡列表可以为空。使用同一设备密钥时，MAC 变化不改变设备码。系统重装丢失密钥时，新设备须按账号上限重新确认绑定。
 
@@ -10,8 +10,10 @@
 
 | 系统 | 安装包 | 运行方式与要求 |
 | --- | --- | --- |
-| macOS | `DeviceProofAgent-0.1.14-macos-universal2.pkg` | macOS 11 起，Intel 和 Apple Silicon 通用，由系统 LaunchDaemon 启动。设备签名需要可用的 Secure Enclave。 |
-| Windows | `DeviceProofAgent-0.1.14-windows.exe` | 统一包自动选择 x64 或 x86，注册 `DeviceProofAgent` 系统服务。最低支持 Windows 7 SP1，需通用 C 运行库及 SHA-2 签名支持。 |
+| macOS | `DeviceProofAgent-macos-latest.pkg` | macOS 11 起，Intel 和 Apple Silicon 通用，由系统 LaunchDaemon 启动。设备签名需要可用的 Secure Enclave。 |
+| Windows | `DeviceProofAgent-windows-latest.exe` | 统一包自动选择 x64 或 x86，注册 `DeviceProofAgent` 系统服务。最低支持 Windows 7 SP1，需通用 C 运行库及 SHA-2 签名支持。 |
+
+正式 Release 的安装包文件名采用固定的 `-latest` 后缀，版本号仍保留在 Release 标签、标题和安装包内部元数据中。
 
 开发包可能使用测试签名，macOS 本地联调包的外层 PKG 可能未签名。分发前核对发布者、安装包签名及 SHA-256。正式 macOS 发布还需 Developer ID 签名和公证。安装包发布身份和设备签名身份分别管理。
 
@@ -71,7 +73,7 @@ v0.1.12 的 macOS 内部程序使用独立的本机自签名身份。从 v0.1.13
 
 ```sh
 unset DPA_PACKAGE_CONFIG DPA_NATIVE_PROFILE
-export DPA_OUTPUT_DIR="$PWD/dist/v0.1.14"
+export DPA_OUTPUT_DIR="$PWD/dist/v0.1.15"
 bash packaging/macos/build-package.sh
 python3 packaging/sign-package.py windows --arch all
 ```
@@ -86,7 +88,7 @@ python3 packaging/sign-package.py windows --arch all
 
 每次正式更换文件都要递增版本号。打包脚本对最终文件计算 SHA-256，并在同一目录生成 `DeviceProofAgent-macos.json` 与 `DeviceProofAgent-windows.json`。签名覆盖专用用途前缀、系统、版本、文件名、字节数和 SHA-256。NCC 用固化的公钥验签，公钥不从下载目录获取。发布者密钥与登录密码加密、挑战签名、设备签名和自动更新协议的密钥相互独立。仅轮换发布公钥时才需要重新分发登录页的信任配置。
 
-在配套 NCC 的前端源码目录，首次使用 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" 0.1.14 "$STAGE" --profile-dir "$PUBLIC_DIR" --build`。后续在已有受控暂存目录执行 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" --refresh "$STAGE"`，先分发版本化安装包，最后替换 `uap/public/DeviceProofAgent/DeviceProofAgent-downloads.json`。不需要重新构建登录页。仅发布一个系统时，输入目录只放该平台的安装包及签名清单。
+在配套 NCC 的前端源码目录，首次使用 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" 0.1.15 "$STAGE" --profile-dir "$PUBLIC_DIR" --build`。后续在已有受控暂存目录执行 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" --refresh "$STAGE"`，先分发对应版本的安装包，最后替换 `uap/public/DeviceProofAgent/DeviceProofAgent-downloads.json`。不需要重新构建登录页。仅发布一个系统时，输入目录只放该平台的安装包及签名清单。
 
 ### NCC 网页构建用的公开配置
 
