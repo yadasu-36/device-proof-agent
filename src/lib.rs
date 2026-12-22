@@ -523,12 +523,6 @@ impl<K: DeviceKeyStore> DeviceAgent<K> {
         validate_hardware(&hardware, signing_time).inspect_err(|_| {
             let code = if hardware.platform_uuid.is_none() && hardware.serial_number.is_none() {
                 "missing_identifiers"
-            } else if !hardware
-                .mac_addresses
-                .iter()
-                .any(|a| a.address_kind == MacAddressKind::Permanent)
-            {
-                "missing_permanent_adapter"
             } else {
                 "invalid_snapshot"
             };
@@ -659,12 +653,11 @@ fn validate_hardware(hardware: &HardwareSnapshot, now: u64) -> Result<(), ProofE
         || !identifiers_valid
         || hardware.captured_at > now.saturating_add(CLOCK_SKEW_SECONDS)
         || now.saturating_sub(hardware.captured_at) > MAX_CHALLENGE_LIFETIME
-        || hardware.mac_addresses.is_empty()
         || hardware.mac_addresses.len() > 64
-        || !hardware
+        || hardware
             .mac_addresses
             .iter()
-            .any(|record| record.address_kind == MacAddressKind::Permanent)
+            .any(|record| record.address_kind != MacAddressKind::Permanent)
     {
         return Err(ProofError::HardwareUnavailable);
     }
@@ -1430,16 +1423,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_identifiers_mac_and_stale_hardware() {
-        let mut hardware = TestKeyStore.hardware_snapshot().unwrap();
-        hardware.platform_uuid = None;
-        hardware.serial_number = None;
-        assert_eq!(
-            validate_hardware(&hardware, 150),
-            Err(ProofError::HardwareUnavailable)
-        );
+    fn accepts_empty_adapters_but_rejects_missing_identifiers_and_stale_hardware() {
         let mut hardware = TestKeyStore.hardware_snapshot().unwrap();
         hardware.mac_addresses.clear();
+        assert_eq!(validate_hardware(&hardware, 150), Ok(()));
+        hardware.platform_uuid = None;
+        hardware.serial_number = None;
         assert_eq!(
             validate_hardware(&hardware, 150),
             Err(ProofError::HardwareUnavailable)

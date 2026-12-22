@@ -322,12 +322,12 @@ pub fn sign(message: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
     Ok(signature.to_der().as_bytes().to_vec())
 }
 
-fn permanent_adapters() -> Result<Vec<MacAddressRecord>, KeyStoreError> {
+fn permanent_adapters() -> Vec<MacAddressRecord> {
     let mut table = null_mut();
     let status = unsafe { GetIfTable2(&mut table) };
     if status != 0 || table.is_null() {
         log::system_error("hardware.adapters", "query_failed", status as i32);
-        return Err(KeyStoreError::Unavailable);
+        return Vec::new();
     }
     let rows = unsafe {
         std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
@@ -356,7 +356,7 @@ fn permanent_adapters() -> Result<Vec<MacAddressRecord>, KeyStoreError> {
     }
     unsafe { FreeMibTable(table.cast()) };
     records.sort_by(|left, right| left.address.cmp(&right.address));
-    Ok(records)
+    records
 }
 
 pub fn hardware() -> Result<HardwareSnapshot, KeyStoreError> {
@@ -380,7 +380,7 @@ pub fn hardware() -> Result<HardwareSnapshot, KeyStoreError> {
         platform_uuid,
         serial_number,
         captured_at: crate::unix_time(),
-        mac_addresses: permanent_adapters()?,
+        mac_addresses: permanent_adapters(),
     })
 }
 

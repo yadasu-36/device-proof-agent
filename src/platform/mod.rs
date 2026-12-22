@@ -71,8 +71,8 @@ impl DeviceKeyStore for PlatformStore {
         native::confirm(&message, remaining as u32)
     }
 
-    fn identity(&self, action: &ChallengeAction) -> Result<KeyIdentity, KeyStoreError> {
-        native::identity(!matches!(action, ChallengeAction::Login))
+    fn identity(&self, _action: &ChallengeAction) -> Result<KeyIdentity, KeyStoreError> {
+        native::identity(true)
     }
 
     fn hardware_snapshot(&self) -> Result<HardwareSnapshot, KeyStoreError> {

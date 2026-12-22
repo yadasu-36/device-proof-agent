@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a physical Mac with Secure Enclave and a built-in network controller"]
+    #[ignore = "requires a physical Mac with Secure Enclave"]
     fn enclave_reopens_for_both_login_modes_and_seals_real_hardware() {
         let signing = SigningKey::random(&mut OsRng);
         let recipient = p256::SecretKey::random(&mut OsRng);
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a physical Mac with Secure Enclave and a built-in network controller"]
+    #[ignore = "requires a physical Mac with Secure Enclave"]
     fn enclave_reopens_signs_and_collects_physical_hardware() {
         let wrapped = new_key().expect("create Secure Enclave key");
         let point = use_key(&wrapped, None).expect("reopen Secure Enclave key");
@@ -229,7 +229,6 @@ mod tests {
         let snapshot = hardware().unwrap();
         assert!(snapshot.platform_uuid.is_some());
         assert!(snapshot.serial_number.is_some());
-        assert!(!snapshot.mac_addresses.is_empty());
         assert!(
             snapshot
                 .mac_addresses
