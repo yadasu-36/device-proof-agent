@@ -54,18 +54,19 @@ Windows 实际位置跟随安装目录。每天第一条事件创建当日文件
 
 推送到 `release` 会触发 [正式发布工作流](.github/workflows/release.yml)。开发分支和 PR 不触发发布。发新版时先修改 `Cargo.toml` 的数字版本并更新 `Cargo.lock`，确认改动和测试后推送 `release`。可以在 GitHub Desktop 上完成推送。不要在发布提交里使用 `[skip ci]`。
 
-- 新版在 GitHub 托管的 Mac 上从分支提交构建，使用固定发布身份签署 macOS 通用 PKG、Windows x64 和 x86 子安装器、统一 EXE 及 NCC 下载清单。签名材料缺失或公钥不匹配时停止。
+- 新版由私有签名工作流在 GitHub 托管 Mac 上编译当前 `release` 提交，专用 Mac 使用公司 Developer ID Application 和 Installer 身份签名，提交 Apple 公证并装订票据。公开工作流按调度返回的运行 ID 下载同一提交的 PKG，核对公司 Team ID、双架构、可信时间戳、公证票据和 Gatekeeper。任何一步失败都会停止发布。
+- Windows x64 和 x86 子安装器、统一 EXE 及两份 NCC 下载清单继续使用原固定发布身份。macOS 的 SHA-256 和清单基于装订后的最终 PKG 生成，两个 macOS 公开证书直接从包中提取。
 - 工作流检查双架构、证书、两个清单的签名、文件名、版本、大小和 SHA-256，在隔离的 Mac 上启动包内服务，再用同一份 EXE 在 Windows Server 2022 和 2025 上测试新装、覆盖、重启、日志与卸载。全部通过后发布 GitHub Release 并回读附件。
 - GitHub Packages 保存相同的 9 个公开文件，包括两个安装包、两个 SHA-256、两个签名清单和三份公开证书。通过 `oras pull ghcr.io/yadasu-36/device-proof-agent:latest` 下载。带 v 的版本号、纯版本号和 `latest` 指向同一摘要。
-- 已有版本只允许同步当前最新正式版。构建输入必须与版本标签一致，重跑会复用 Release 原附件，校验后补同步 Packages。工作流拒绝覆盖内容不同的版本或把 `latest` 回退到旧版。
+- 已有版本只允许同步当前最新正式版。构建输入必须与版本标签一致。同版本推送只验证现有附件，手动取消勾选 `verify_build` 后才会尝试补同步 Packages。工作流拒绝覆盖内容不同的版本或把 `latest` 回退到旧版。
 
 ### 首次配置 GitHub Actions 签名
 
 在原签名 Mac 上用具有仓库管理权限的 GitHub CLI 登录，运行 `python3 -B .github/release/signing.py configure`。这一步读取钥匙串中已有的发布身份，先与 `packaging/publisher.pem` 核对，再由 GitHub CLI 通过标准输入加密写入 `device-proof-release` 环境的 `DPA_PUBLISHER_KEY_B64` 和 `DPA_PUBLISHER_PASSWORD`。环境只允许 `release` 分支部署。限制能够推送和合并到该分支的人员，并审查所有签名、构建和工作流改动。勿将签名材料复制到文件、命令行参数或聊天。
 
-配置后在 Actions 中选择 **Release Device Proof Agent**，选择 `release` 分支并勾选 `verify_build`，即可演练完整构建与安装验证，不修改 Git 标签、Release 或 Packages。取消勾选可手动重试发布。
+跨仓库调度使用环境 Secret `DPA_SIGNER_ACTIONS_TOKEN`。细粒度令牌只授权私有签名仓库的 Actions 读写及默认的 Metadata 只读。轮换时通过 GitHub CLI 的隐藏输入更新同一环境，避免在命令行中传递令牌。私有仓库只允许签名管理员写入。专用 Runner 仅注册到私有仓库，保持登录、联网和钥匙串可用。Apple 证书私钥和 `dpa-notary` 公证凭据只配置在签名机上。
 
-v0.1.12 的 macOS 内部程序使用独立的本机自签名身份。从 v0.1.13 起，托管构建的内部程序使用固定发布证书，需用旧版已绑定设备验收钥匙串访问和覆盖升级。自签名包仍受终端的系统信任策略约束，此流程不执行 Apple Developer ID 公证。
+配置后在 Actions 中选择 **Release Device Proof Agent**，选择 `release` 分支并勾选 `verify_build`，即可演练完整构建、真实 Apple 公证与安装验证，不修改 Git 标签、Release 或 Packages。旧自签名版本覆盖升级还需在已绑定设备上验收钥匙串访问。
 
 ## 无扩展窗口版构建
 
@@ -84,7 +85,7 @@ python3 packaging/sign-package.py windows --arch all
 
 `packaging/publisher.pem` 保存发布者公开证书。本地发布身份保存在签名机当前用户的 macOS 钥匙串。云端签名使用上述受限 GitHub Actions 环境。安装包不能恢复私钥。首次建立独立发布身份才运行 `python3 -B packaging/publisher.py initialize`。仓库已有公开证书时禁止重复初始化。密钥丢失或不匹配会终止签名。使用受控方式备份钥匙串，迁移签名机时先恢复原身份，并核对公钥指纹。
 
-本地签名采用固定的 RSA-3072 发布密钥。Windows 的 x64 和 x86 子安装器、服务程序、卸载程序与统一 EXE 都使用该身份。macOS 本地 PKG 使用该身份，内部程序沿用原代码签名身份。Developer ID 正式签名及公证与下载清单验签分别核对。未签名的本地调试包不会生成下载清单。
+固定的 RSA-3072 发布密钥用于 Windows 的 x64 和 x86 子安装器、服务程序、卸载程序与统一 EXE，也用于 NCC 下载清单。macOS 本地自签测试包可使用该身份。正式发布分别核对 Developer ID 签名、Apple 公证与下载清单签名。未签名的本地调试包不会生成下载清单。
 
 每次正式更换文件都要递增版本号。打包脚本对最终文件计算 SHA-256，并在同一目录生成 `DeviceProofAgent-macos.json` 与 `DeviceProofAgent-windows.json`。签名覆盖专用用途前缀、系统、版本、文件名、字节数和 SHA-256。NCC 用固化的公钥验签，公钥不从下载目录获取。发布者密钥与登录密码加密、挑战签名、设备签名和自动更新协议的密钥相互独立。仅轮换发布公钥时才需要重新分发登录页的信任配置。
 

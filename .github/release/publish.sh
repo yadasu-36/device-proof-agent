@@ -24,7 +24,7 @@ if [[ "$EXISTING" == false ]]; then
 | Windows x64 / x86 | [统一安装包 EXE]($download/$win) | [校验文件]($download/$win.sha256) |
 | macOS Apple Silicon / Intel | [通用安装包 PKG]($download/$mac) | [校验文件]($download/$mac.sha256) |
 
-本版本使用自签名证书。Windows 可能提示未知发布者。macOS 尚未使用 Apple Developer ID 签名和公证，未信任该证书的 Mac 可能拒绝安装。
+macOS 通用安装包已使用 Apple Developer ID 签名，通过 Apple 公证并装订公证票据。Windows 统一安装包仍使用自签名证书，系统可能提示未知发布者。
 
 NCC 分发时请同时更新两个安装包及对应的签名清单。发布公钥保持不变。日志按本机日期滚动，保留 30 天。
 

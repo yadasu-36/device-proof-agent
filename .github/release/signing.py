@@ -18,7 +18,6 @@ REPOSITORY = "yadasu-36/device-proof-agent"
 ENVIRONMENT = "device-proof-release"
 KEY = "DPA_PUBLISHER_KEY_B64"
 PASSWORD = "DPA_PUBLISHER_PASSWORD"
-IDENTITY = "Device Proof Agent Local Publisher"
 
 
 def checked_record(password, encrypted, directory):
@@ -31,7 +30,6 @@ def checked_record(password, encrypted, directory):
     if actual != publisher.public_key():
         raise RuntimeError("Signing identity differs from packaging/publisher.pem")
     publisher.openssl("x509", "-in", publisher.CERTIFICATE, "-checkend", "0", "-noout")
-    return path
 
 
 def api(endpoint, method="GET", body=None):
@@ -107,16 +105,7 @@ def build():
     original = subprocess.check_output(["security", "default-keychain", "-d", "user"], text=True).strip().strip('"')
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
         directory = Path(tmp)
-        key = checked_record(password, encrypted, directory)
-        archive = directory / "signer.p12"
-        p12_password = secrets.token_urlsafe(40)
-        result = subprocess.run([
-            "openssl", "pkcs12", "-export", "-in", publisher.CERTIFICATE, "-inkey", key,
-            "-passin", "stdin", "-passout", "env:DPA_IMPORT_PASS", "-name", IDENTITY,
-            "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1", "-out", archive,
-        ], env=dict(os.environ, DPA_IMPORT_PASS=p12_password), input=password + b"\n", capture_output=True)
-        if result.returncode:
-            raise RuntimeError("Could not prepare the encrypted signing identity")
+        checked_record(password, encrypted, directory)
         chain = directory / "build.keychain-db"
         if any(char in str(directory) for char in '"\r\n\\'):
             raise RuntimeError("Unsupported temporary directory")
@@ -129,16 +118,14 @@ def build():
             current = subprocess.check_output(["security", "default-keychain", "-d", "user"], text=True)
             if Path(current.strip().strip('"')).resolve() != chain.resolve():
                 raise RuntimeError("Temporary keychain is not active")
-            security_command(f'import "{archive}" -k "{chain}" -x -P {p12_password} -T /usr/bin/codesign')
-            security_command(f'set-key-partition-list -S apple-tool:,apple:,codesign: -s -k {unlock} "{chain}"')
             publisher.keychain(password + b"\n" + encrypted)
             if publisher.keychain() != password + b"\n" + encrypted:
                 raise RuntimeError("The hosted runner did not select the expected signing identity")
-            env = dict(os.environ, DPA_SIGNING_IDENTITY=IDENTITY, DPA_PACKAGE_ARCH="universal2",
-                       DPA_OUTPUT_DIR=str(ROOT / "dist"), PYTHONDONTWRITEBYTECODE="1")
+            # The dedicated Mac has signed and stapled the PKG. Keep the NCC trust root unchanged.
+            publisher.write_manifest(ROOT / "dist/DeviceProofAgent-macos-latest.pkg")
+            env = dict(os.environ, DPA_OUTPUT_DIR=str(ROOT / "dist"), PYTHONDONTWRITEBYTECODE="1")
             for name in ("DPA_PACKAGE_CONFIG", "DPA_NATIVE_PROFILE", "DPA_RELEASE", "DPA_LOCAL_TEST", "DPA_INSTALLER_IDENTITY"):
                 env.pop(name, None)
-            subprocess.run(["bash", "packaging/macos/build-package.sh"], cwd=ROOT, env=env, check=True)
             subprocess.run([sys.executable, "packaging/sign-package.py", "windows", "--arch", "all"],
                            cwd=ROOT, env=env, check=True)
         finally:

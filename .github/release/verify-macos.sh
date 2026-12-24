@@ -6,36 +6,13 @@ set -euo pipefail
 }
 trap 'echo "::error::Mac package verification failed on line $LINENO"' ERR
 pkg="verified/DeviceProofAgent-macos-latest.pkg"
-"$DPA_RCODESIGN" print-signature-info "$pkg" > "$RUNNER_TEMP/signature.txt"
-for field in checksum_verifies rsa_signature_verifies cms_signature_verifies; do
-    grep -Eq "^[[:space:]]+$field: true$" "$RUNNER_TEMP/signature.txt"
-done
-xar -f "$pkg" --dump-toc="$RUNNER_TEMP/toc.xml"
-python3 - "$RUNNER_TEMP/toc.xml" <<'PYTHON'
-import base64, sys
-from pathlib import Path
-import xml.etree.ElementTree as ET
-
-cert = Path("verified/DeviceProofAgent-macos-Installer.cer").read_bytes()
-toc = ET.parse(sys.argv[1])
-for kind in ["signature", "x-signature"]:
-    node = toc.find(f".//{kind}//{{*}}X509Certificate")
-    if node is None or base64.b64decode(node.text) != cert:
-        raise SystemExit("PKG signature does not match the pinned installer certificate")
-PYTHON
+# macos.py has verified the Developer ID identities, notarization and both slices.
 pkgutil --expand-full "$pkg" "$RUNNER_TEMP/expanded"
 base="$RUNNER_TEMP/expanded"
 cmp packaging/macos/managed-postinstall "$base/Scripts/postinstall"
 cmp packaging/macos/preinstall "$base/Scripts/preinstall"
 test -f "$base/Scripts/window-service"
 agent="$base/Payload/Library/Application Support/Device Proof Agent/bin/device-proof-agent"
-codesign --verify --strict --all-architectures "$agent"
-(cd "$RUNNER_TEMP" && codesign -d --extract-certificates "$agent")
-cmp "$RUNNER_TEMP/codesign0" verified/DeviceProofAgent-macOS-Publisher.cer
-case "$(lipo -archs "$agent")" in
-    "x86_64 arm64"|"arm64 x86_64") ;;
-    *) echo "::error::Missing universal architecture"; exit 1 ;;
-esac
 sudo /bin/bash -eu -s -- "$agent" "$VERSION" <<'SH'
 trap 'echo "::error::Mac service verification failed on line $LINENO"' ERR
 bin="$1"
