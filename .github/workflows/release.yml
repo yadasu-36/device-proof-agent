@@ -51,6 +51,7 @@ jobs:
 
       - name: Test the release commit
         run: |
+          bash .github/release/test-macos-device-access.sh
           cargo fmt --check
           cargo test --locked
 

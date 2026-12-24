@@ -209,6 +209,10 @@ fn installer_event(name: &str) -> bool {
         "port" => log::fail("install", "port_check_failed"),
         "tls" => log::fail("install", "certificate_setup_failed"),
         "permissions" => log::fail("install", "log_permissions_failed"),
+        #[cfg(target_os = "macos")]
+        "device_access" => log::fail("install", "device_key_authorization_failed"),
+        #[cfg(target_os = "macos")]
+        "device_signature" => log::fail("install", "device_key_signature_failed"),
         "register" => log::fail("install", "registration_failed"),
         "start" => log::fail("install", "service_start_failed"),
         "self_check" => log::fail("install", "self_check_failed"),
@@ -222,6 +226,14 @@ fn installer_event(name: &str) -> bool {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-existing-device-key"))
+    {
+        if env::args_os().len() != 2 || platform::check_existing_device_key().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     initialize_diagnostics();
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--installer-event")) {
         let mut args = env::args_os().skip(2);
@@ -347,6 +359,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     log::ok("service", "starting");
+    #[cfg(target_os = "macos")]
+    platform::prepare_service().map_err(|_| "device identity verification failed")?;
     #[cfg(windows)]
     let tls = if options.service {
         let home = std::env::current_exe()?

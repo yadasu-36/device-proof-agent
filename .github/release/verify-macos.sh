@@ -11,6 +11,8 @@ pkgutil --expand-full "$pkg" "$RUNNER_TEMP/expanded"
 base="$RUNNER_TEMP/expanded"
 cmp packaging/macos/managed-postinstall "$base/Scripts/postinstall"
 cmp packaging/macos/preinstall "$base/Scripts/preinstall"
+cmp packaging/macos/device-access.sh "$base/Scripts/device-access.sh"
+test -x "$base/Scripts/device-key-access"
 test -f "$base/Scripts/window-service"
 agent="$base/Payload/Library/Application Support/Device Proof Agent/bin/device-proof-agent"
 sudo /bin/bash -eu -s -- "$agent" "$VERSION" <<'SH'
@@ -65,3 +67,21 @@ if required - {e['code'] for e in entries}:
 print('macOS service, expiry, self-check, permissions and privacy passed')
 PY
 SH
+
+# Check PackageKit's actual fresh-install and reinstall entry points as well.
+# A hosted Mac has no enrolled device key. Existing-key acceptance runs on a physical Mac.
+installed="/Library/Application Support/Device Proof Agent/bin/device-proof-agent"
+for pass in first second; do
+    sudo /usr/sbin/installer -pkg "$pkg" -target /
+    cmp "$agent" "$installed"
+    status=$(sudo "$installed" --check-running)
+    [[ "$status" == "version=$VERSION service_pid="*" installation_key=not_checked" ]]
+    if sudo "$installed" --check-existing-device-key; then
+        echo "A clean hosted runner unexpectedly has an enrolled identity." >&2
+        exit 1
+    fi
+    sudo /bin/launchctl print system/org.deviceproof.agent >/dev/null
+    sudo /bin/test ! -e "/Library/Application Support/Device Proof Agent/previous/device-key-state"
+    sudo /bin/test ! -e "/Library/Application Support/Device Proof Agent/previous/device-key-result"
+    echo "PackageKit $pass installation and service check passed"
+done

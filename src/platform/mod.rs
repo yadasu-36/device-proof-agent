@@ -17,6 +17,8 @@ mod native;
 #[cfg(any(windows, test))]
 mod smbios;
 pub use native::{HARDWARE_SOURCE, MAC_SOURCE};
+#[cfg(target_os = "macos")]
+pub use native::{check_existing_device_key, install_key_verified, prepare_service};
 
 pub fn key_source() -> &'static str {
     #[cfg(windows)]

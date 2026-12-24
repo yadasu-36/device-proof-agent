@@ -46,6 +46,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=DevicePlatform");
     for framework in [
         "CryptoKit",
+        "LocalAuthentication",
         "Security",
         "CoreFoundation",
         "Foundation",

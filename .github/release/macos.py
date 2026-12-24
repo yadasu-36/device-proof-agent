@@ -39,23 +39,27 @@ def verify(folder, version, collect):
         if info.get("version") != version or info.get("identifier") != "org.deviceproof.agent":
             raise ValueError("Unexpected macOS package version or identifier")
         agent = base / "Payload/Library/Application Support/Device Proof Agent/bin/device-proof-agent"
-        if sorted(output("lipo", "-archs", agent).split()) != ["arm64", "x86_64"]:
-            raise ValueError("Expected a universal macOS agent")
+        helper = base / "Scripts/device-key-access"
         requirement = (
             f'anchor apple generic and certificate leaf[subject.OU] = "{TEAM_ID}" '
+            'and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
             'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
         )
-        subprocess.run(["codesign", "--verify", "--strict", "--all-architectures", "-R=" + requirement, agent], check=True)
         leaves = []
-        for arch in ("arm64", "x86_64"):
-            prefix = str(root / (arch + "-cert-"))
-            details = output("codesign", "-d", "--arch", arch, "--verbose=4", "--extract-certificates=" + prefix, agent)
-            if "runtime" not in details or "Timestamp=" not in details:
-                raise ValueError(f"Missing hardened runtime or timestamp for {arch}")
-            leaves.append(Path(prefix + "0").read_bytes())
+        for name, binary in [("agent", agent), ("acl-helper", helper)]:
+            if sorted(output("lipo", "-archs", binary).split()) != ["arm64", "x86_64"]:
+                raise ValueError(f"Expected universal2 for {name}")
+            required_identity = f'identifier "{binary.name}" and {requirement}'
+            subprocess.run(["codesign", "--verify", "--strict", "--all-architectures", "-R=" + required_identity, binary], check=True)
+            for arch in ("arm64", "x86_64"):
+                prefix = str(root / (name + "-" + arch + "-cert-"))
+                details = output("codesign", "-d", "--arch", arch, "--verbose=4", "--extract-certificates=" + prefix, binary)
+                if "runtime" not in details or "Timestamp=" not in details:
+                    raise ValueError(f"Missing hardened runtime or timestamp for {name} {arch}")
+                leaves.append(Path(prefix + "0").read_bytes())
         application = leaves[0]
-        if leaves[1] != application:
-            raise ValueError("Different Developer ID signers across architectures")
+        if any(leaf != application for leaf in leaves):
+            raise ValueError("Different Developer ID signers across executables or architectures")
         for name, data, role in [(CERTIFICATES[0], application, "Application"),
                                  (CERTIFICATES[1], installer, "Installer")]:
             check_apple_certificate(data, role)

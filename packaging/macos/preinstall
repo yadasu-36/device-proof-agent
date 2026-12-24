@@ -6,12 +6,13 @@ target_volume="${3:-/}"
 install_dir="${target_volume%/}/Library/Application Support/Device Proof Agent"
 daemon_plist="${target_volume%/}/Library/LaunchDaemons/org.deviceproof.agent.plist"
 helper="/Applications/Device Proof Agent Setup.app"
+. "$(dirname "$0")/device-access.sh"
 window=0
 if [[ -f "$(dirname "$0")/window-service" ]]; then
     window=1
 fi
 browser_files=(extension.crx extension.zip updates.xml)
-for item in "$install_dir/Browser/"{extension.crx,extension.zip,updates.xml} \
+for item in "$access_marker" "$access_result" "$install_dir/Browser/"{extension.crx,extension.zip,updates.xml} \
     "$install_dir" "$install_dir/Browser" "$install_dir/Browser/external.sh" "$install_dir/Browser/chrome.owned" "$install_dir/Browser/edge.owned" "$install_dir/bin" "$install_dir/previous" "$install_dir/config.json" "$install_dir/bin/device-proof-agent" "$daemon_plist" "$helper" "$install_dir/loopback.cer" "$install_dir/installed-trust.cer" "$install_dir/config.defaults.json" /Library/Logs/DeviceProofAgent; do
     if [[ -L "$item" ]] || { [[ -e "$item" ]] && [[ ! -O "$item" || $((8#$(/usr/bin/stat -f '%Lp' "$item") & 022)) -ne 0 ]]; }; then
         echo "Invalid installation path or owner." >&2
@@ -19,7 +20,7 @@ for item in "$install_dir/Browser/"{extension.crx,extension.zip,updates.xml} \
     fi
 done
 if [[ -e "$install_dir/previous-trust.cer" ]]; then
-    echo "Resolve the previous certificate rotation before upgrading." >&2
+    echo "Resolve the previous certificate rotation before reinstalling." >&2
     exit 1
 fi
 if [[ "$window" == 1 && ( -e "$install_dir/config.new.json" || -L "$install_dir/config.new.json" ) ]]; then
@@ -58,7 +59,8 @@ if [[ -f "$install_dir/bin/device-proof-agent" ]]; then
     if [[ -f "$daemon_plist" ]]; then
         cp -p "$daemon_plist" "$install_dir/previous/daemon.plist"
     fi
-    if [[ "$target_volume" == / ]] && /bin/launchctl print system/org.deviceproof.agent >/dev/null 2>&1; then
-        touch "$install_dir/previous/active"
-    fi
 fi
+
+# This must finish before PackageKit is allowed to replace the old executable.
+# Check the System Keychain even after a prior uninstall removed all files.
+prepare_device_access

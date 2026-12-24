@@ -2,7 +2,7 @@
 
 供网页登录使用的本机设备证明服务，采用 [MIT 许可证](LICENSE)。Rust 负责协议、HTTPS 和升级，macOS 通过 Swift 调用 CryptoKit 与 IOKit，Windows 通过系统 API 调用 TPM 和网卡接口。
 
-0.1.15 配合新版 NCC 登录页，内网 HTTP 登录只在原页显示验证进度。使用账号密码或确认扫码后，浏览器通过本机的无界面验证页接入设备服务。请在运行浏览器的电脑上安装或覆盖升级组件，旧组件无法处理内网登录页发起的页内验证。无需导入 IP 或端口表。
+0.1.17 配合新版 NCC 登录页，内网 HTTP 登录只在原页显示验证进度。使用账号密码或确认扫码后，浏览器通过本机的无界面验证页接入设备服务。请在运行浏览器的电脑上安装或覆盖升级组件，旧组件无法处理内网登录页发起的页内验证。无需导入 IP 或端口表。
 
 服务先核对站点和签名挑战，再用本机密钥签署硬件信息并加密。网页只转交加密结果。有效登录挑战可以在新电脑上初始化本机身份，账号绑定仍需用户在 NCC 确认并由服务端核验。设备码来自设备公钥摘要，网卡列表可以为空。使用同一设备密钥时，MAC 变化不改变设备码。系统重装丢失密钥时，新设备须按账号上限重新确认绑定。
 
@@ -25,7 +25,14 @@
 - 升级旧窗口版先核验原配对关系，保留环境名、原有 HTTPS 入口和登录路径，移除固定 HTTP 入口、端口列表及内置公钥的重复副本。服务仍使用原设备密钥。若发现配置损坏或配对不匹配，停止升级并保留原配置。
 - 安装器先暂存新配置，再替换生效文件。服务启动并通过自检后，删除安装器创建的旧程序和配置备份。重复覆盖不会追加新配置项。遇到启动失败时恢复原程序和配置。遇到中断或恢复失败时保留必要的恢复文件供排查。
 - macOS 将配置保存在 `/Library/Application Support/Device Proof Agent/config.json`，Windows 保存在服务安装目录。设备密钥由系统保管，配置不包含设备私钥。升级无需清理钥匙串、删除设备绑定或卸载原服务。
+- macOS 安装器先停止旧服务，保留原设备密钥及其访问控制列表（ACL）。新服务在接受请求前，用原设备密钥完成一次签名和验签。首次安装没有设备密钥时，仍由有效登录挑战触发创建。
+- 新服务禁用交互后读取原条目。若系统要求交互，安装器核验公司签名、程序标识和授权路径后，最多迁移一次该条目的读取 ACL。若系统仅返回授权失败（`-25293` 或 `-2147416032`），还须确认受信任应用列表确实为空，已有授权不会被此分支覆盖。系统钥匙串可能单独要求确认。迁移后由同一服务进程重新读取、签名和验签。正常读取、硬件签名失败及失败回滚均不写 ACL。
+- 迁移或自检失败时，安装器停止服务并恢复原程序和配置。已经迁移给公司签名程序的授权会保留。请勿删除原钥匙串条目，换钥会改变设备 ID。
 - NCC 登录接口也需要启用相同配对公钥对应的动态签名策略。客户端安装成功后还需验证实际网页入口及业务登录。
+
+macOS 窗口版安装完成后执行 `"/Library/Application Support/Device Proof Agent/bin/device-proof-agent" --check-running`。输出的 `service_pid` 对应当前系统服务，`installation_key=verified` 表示该进程在本次安装中已用原条目签署随机挑战并通过公钥验签。新装无密钥或服务已重启时显示 `not_checked`。它与实际业务请求后的 `deviceSigningReady` 分开记录。
+
+独立诊断命令 `--check-existing-device-key` 只在调用者的安全会话内验证系统钥匙串已有条目，不创建密钥、不申请授权、不修改 ACL。该命令不接受待签名内容。它不能代替安装时系统服务的验签结果或 NCC 配对验证。
 
 ## 系统服务
 
@@ -66,7 +73,7 @@ Windows 实际位置跟随安装目录。每天第一条事件创建当日文件
 
 跨仓库调度使用环境 Secret `DPA_SIGNER_ACTIONS_TOKEN`。细粒度令牌只授权私有签名仓库的 Actions 读写及默认的 Metadata 只读。轮换时通过 GitHub CLI 的隐藏输入更新同一环境，避免在命令行中传递令牌。私有仓库只允许签名管理员写入。专用 Runner 仅注册到私有仓库，保持登录、联网和钥匙串可用。Apple 证书私钥和 `dpa-notary` 公证凭据只配置在签名机上。
 
-配置后在 Actions 中选择 **Release Device Proof Agent**，选择 `release` 分支并勾选 `verify_build`，即可演练完整构建、真实 Apple 公证与安装验证，不修改 Git 标签、Release 或 Packages。旧自签名版本覆盖升级还需在已绑定设备上验收钥匙串访问。
+配置后在 Actions 中选择 **Release Device Proof Agent**，选择 `release` 分支并勾选 `verify_build`，即可演练完整构建、真实 Apple 公证与安装验证，不修改 Git 标签、Release 或 Packages。托管 Mac 验证首次安装和重新安装，已绑定设备的钥匙串访问需在实体 Mac 上单独验收。
 
 ## 无扩展窗口版构建
 
@@ -74,7 +81,7 @@ Windows 实际位置跟随安装目录。每天第一条事件创建当日文件
 
 ```sh
 unset DPA_PACKAGE_CONFIG DPA_NATIVE_PROFILE
-export DPA_OUTPUT_DIR="$PWD/dist/v0.1.15"
+export DPA_OUTPUT_DIR="$PWD/dist/v0.1.17"
 bash packaging/macos/build-package.sh
 python3 packaging/sign-package.py windows --arch all
 ```
@@ -89,7 +96,7 @@ python3 packaging/sign-package.py windows --arch all
 
 每次正式更换文件都要递增版本号。打包脚本对最终文件计算 SHA-256，并在同一目录生成 `DeviceProofAgent-macos.json` 与 `DeviceProofAgent-windows.json`。签名覆盖专用用途前缀、系统、版本、文件名、字节数和 SHA-256。NCC 用固化的公钥验签，公钥不从下载目录获取。发布者密钥与登录密码加密、挑战签名、设备签名和自动更新协议的密钥相互独立。仅轮换发布公钥时才需要重新分发登录页的信任配置。
 
-在配套 NCC 的前端源码目录，首次使用 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" 0.1.15 "$STAGE" --profile-dir "$PUBLIC_DIR" --build`。后续在已有受控暂存目录执行 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" --refresh "$STAGE"`，先分发对应版本的安装包，最后替换 `uap/public/DeviceProofAgent/DeviceProofAgent-downloads.json`。不需要重新构建登录页。仅发布一个系统时，输入目录只放该平台的安装包及签名清单。
+在配套 NCC 的前端源码目录，首次使用 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" 0.1.17 "$STAGE" --profile-dir "$PUBLIC_DIR" --build`。后续在已有受控暂存目录执行 `node config/deviceDistribution.js "$DPA_OUTPUT_DIR" --refresh "$STAGE"`，先分发对应版本的安装包，最后替换 `uap/public/DeviceProofAgent/DeviceProofAgent-downloads.json`。不需要重新构建登录页。仅发布一个系统时，输入目录只放该平台的安装包及签名清单。
 
 ### NCC 网页构建用的公开配置
 

@@ -2,8 +2,25 @@ import CoreFoundation
 import CryptoKit
 import Foundation
 import IOKit
+import LocalAuthentication
 
 private typealias DeviceKey = SecureEnclave.P256.Signing.PrivateKey
+
+// The system agent must not ask the console user to authenticate a daemon.
+private func unattendedContext() -> LAContext {
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    return context
+}
+
+private func numericError(_ error: Error) -> Int32 {
+    if case let CryptoKitError.underlyingCoreCryptoError(code) = error {
+        return code
+    }
+    let native = error as NSError
+    let underlying = native.userInfo[NSUnderlyingErrorKey] as? NSError
+    return Int32(truncatingIfNeeded: (underlying ?? native).code)
+}
 
 private func writeData(_ data: Data, _ output: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
     guard data.count <= capacity else { return 0 }
@@ -13,19 +30,26 @@ private func writeData(_ data: Data, _ output: UnsafeMutablePointer<UInt8>, _ ca
 
 @_cdecl("dpa_create_key")
 public func createKey(_ output: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
-    guard SecureEnclave.isAvailable, let key = try? DeviceKey() else { return 0 }
+    guard SecureEnclave.isAvailable,
+          let key = try? DeviceKey(authenticationContext: unattendedContext()) else { return 0 }
     return writeData(key.dataRepresentation, output, capacity)
 }
 
 @_cdecl("dpa_use_key")
 public func useKey(_ wrapped: UnsafePointer<UInt8>, _ count: Int,
                    _ message: UnsafePointer<UInt8>?, _ messageLength: Int,
-                   _ output: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
-    guard let key = try? DeviceKey(dataRepresentation: Data(bytes: wrapped, count: count)) else { return 0 }
-    guard let message else { return writeData(key.publicKey.x963Representation, output, capacity) }
-    let input = Data(bytes: message, count: messageLength)
-    guard let signature = try? key.signature(for: input) else { return 0 }
-    return writeData(signature.derRepresentation, output, capacity)
+                   _ output: UnsafeMutablePointer<UInt8>, _ capacity: Int,
+                   _ status: UnsafeMutablePointer<Int32>) -> Int {
+    do {
+        let key = try DeviceKey(dataRepresentation: Data(bytes: wrapped, count: count),
+                                authenticationContext: unattendedContext())
+        guard let message else { return writeData(key.publicKey.x963Representation, output, capacity) }
+        let signature = try key.signature(for: Data(bytes: message, count: messageLength))
+        return writeData(signature.derRepresentation, output, capacity)
+    } catch {
+        status.pointee = numericError(error)
+        return 0
+    }
 }
 
 private func property(_ service: io_object_t, _ name: String) -> AnyObject? {
