@@ -53,10 +53,12 @@ if [[ -z "${DPA_SYSTEM_SERVICE:-}" ]]; then
     /usr/bin/plutil -replace CFBundleVersion -string "$package_version" "$helper/Contents/Info.plist"
 fi
 helper_archs=()
+keychain_archs=()
 
 for build_target in "${build_targets[@]}"; do
     swift_arch="${build_target%%-*}"
     [[ "$swift_arch" != aarch64 ]] || swift_arch=arm64
+    keychain_archs+=(-arch "$swift_arch")
     if [[ -z "${DPA_SYSTEM_SERVICE:-}" ]]; then
         /usr/bin/xcrun swiftc -O -target "$swift_arch-apple-macosx11.0" "$project_root/packaging/macos/Setup.swift" -o "$staging_dir/Setup-$swift_arch"
         helper_archs+=("$staging_dir/Setup-$swift_arch")
@@ -87,6 +89,15 @@ if [[ -z "${DPA_SYSTEM_SERVICE:-}" ]]; then
 fi
 /usr/bin/codesign --force --options runtime "$timestamp" --sign "$signing_identity" "$install_dir/bin/device-proof-agent"
 /usr/bin/codesign --verify --strict "$install_dir/bin/device-proof-agent"
+# Only PackageKit needs the authority to change the device item's application list.
+keychain_helper="$staging_dir/scripts/device-key-access"
+/usr/bin/xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    -mmacosx-version-min=11.0 "${keychain_archs[@]}" -framework Security -framework CoreFoundation \
+    "$project_root/packaging/macos/device-key-access.c" -o "$keychain_helper"
+/usr/bin/codesign --force --options runtime "$timestamp" --sign "$signing_identity" "$keychain_helper"
+/usr/bin/codesign --verify --strict --all-architectures "$keychain_helper"
+chmod 755 "$keychain_helper"
+cp "$project_root/packaging/macos/device-access.sh" "$staging_dir/scripts/device-access.sh"
 if [[ "${DPA_SYSTEM_SERVICE:-}" == window ]]; then
     # Installer-only marker. Old installations may still have config.defaults.json.
     touch "$staging_dir/scripts/window-service"

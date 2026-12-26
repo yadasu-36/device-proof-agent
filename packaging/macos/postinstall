@@ -14,7 +14,7 @@ receipt="$install_dir/installed-trust.cer"
 uid=$(/usr/bin/stat -f %u /dev/console)
 rotated=0
 initialized=0
-restarted=0
+. "$(dirname "$0")/device-access.sh"
 has_console=0
 if [[ "$uid" -ge 501 ]] && /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then
     has_console=1
@@ -30,10 +30,8 @@ rollback() {
     set +e
     install_event "$install_stage"
     install_event rollback
-    echo "Installation failed. Restoring the previous service." >&2
-    if [[ "$restarted" == 1 ]]; then
-        /bin/launchctl bootout "$service" 2>/dev/null
-    fi
+    echo "Installation failed. Service stopped. Run the installer again to authorize the device key." >&2
+    stop_failed_install || exit 1
     if [[ -e "$receipt" ]] && ! cmp -s "$receipt" "$previous/installed-trust.cer"; then
         /bin/launchctl asuser "$uid" "$setup" --remove || exit 1
     fi
@@ -69,16 +67,6 @@ rollback() {
         rm -f "$setup" "$helper/Contents/Info.plist" "$helper/Contents/_CodeSignature/CodeResources"
         rmdir "$helper/Contents/MacOS" "$helper/Contents/_CodeSignature" "$helper/Contents" "$helper" 2>/dev/null
     fi
-    if [[ -e "$previous/active" && "$restarted" == 1 ]]; then
-        /bin/launchctl enable "$service"
-        /bin/launchctl bootstrap system "$daemon_plist" || exit 1
-        origin=$(/usr/bin/plutil -extract allowedOrigins.0 raw -o - "$configuration")
-        for route in health device/capabilities; do
-            /usr/bin/curl --noproxy '*' --retry 4 --retry-connrefused --max-time 4 -fsS -H "Origin: $origin" "https://127.0.0.1:47321/v1/$route" >/dev/null || echo "Previous service needs inspection." >&2
-        done
-    elif [[ ! -e "$previous/active" && "$restarted" == 1 ]]; then
-        /bin/launchctl disable "$service"
-    fi
     exit 1
 }
 
@@ -92,17 +80,11 @@ log_dir=/Library/Logs/DeviceProofAgent
 chmod 750 "$log_dir"
 install_event begin
 install_stage=configure
-args=(--config "$install_dir/config.defaults.json" --check-config)
-if [[ -e "$configuration" ]]; then
-    args+=(--check-upgrade "$configuration")
-fi
-"$binary" "${args[@]}"
+"$binary" --config "$install_dir/config.defaults.json" --check-config
+install_stage=device_access
+authorize_device_access "$binary" || rollback
+install_stage=configure
 /usr/bin/install -o root -g wheel -m 644 "$install_dir/config.defaults.json" "$configuration"
-install_stage=stop
-if /bin/launchctl print "$service" >/dev/null 2>&1; then
-    /bin/launchctl bootout "$service"
-fi
-restarted=1
 install_stage=port
 "$binary" --check-port
 install_stage=tls
@@ -136,12 +118,6 @@ if ! "$binary" --config "$configuration" --check-service "$certificate"; then
         result=0
         /bin/launchctl asuser "$uid" /usr/bin/sudo -u "#$uid" "$setup" --install || result=$?
     fi
-    if [[ "$result" == 2 && ! -e "$previous/active" && "$rotated" == 0 ]]; then
-        touch "$install_dir/pending-authorization"
-        install_event pending_authorization
-        echo "Authorization pending. Open Device Proof Agent Setup in Applications to continue." >&2
-        exit 0
-    fi
     [[ "$result" == 0 ]] || rollback
     "$binary" --config "$configuration" --check-service "$certificate"
 fi
@@ -151,4 +127,5 @@ if [[ "$rotated" == 1 ]]; then
     /bin/launchctl asuser "$uid" "$setup" --retire
     "$binary" --commit-tls
 fi
+rm -f "$access_marker"
 install_event complete

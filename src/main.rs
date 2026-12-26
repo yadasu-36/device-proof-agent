@@ -36,6 +36,7 @@ use platform::PlatformStore;
 
 mod broker;
 mod deployment;
+mod install_state;
 mod installation;
 mod native;
 mod pairing;
@@ -70,6 +71,12 @@ struct Options {
     #[cfg(target_os = "macos")]
     #[arg(long, exclusive = true)]
     commit_tls: bool,
+    #[cfg(target_os = "macos")]
+    #[arg(long, exclusive = true)]
+    check_device_key: bool,
+    #[cfg(target_os = "macos")]
+    #[arg(long, exclusive = true)]
+    check_device_key_unattended: bool,
     #[arg(long, exclusive = true)]
     check_port: bool,
     #[arg(long)]
@@ -209,6 +216,8 @@ fn installer_event(name: &str) -> bool {
         "port" => log::fail("install", "port_check_failed"),
         "tls" => log::fail("install", "certificate_setup_failed"),
         "permissions" => log::fail("install", "log_permissions_failed"),
+        #[cfg(target_os = "macos")]
+        "device_access" => log::fail("install", "device_key_authorization_failed"),
         "register" => log::fail("install", "registration_failed"),
         "start" => log::fail("install", "service_start_failed"),
         "self_check" => log::fail("install", "self_check_failed"),
@@ -235,6 +244,16 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(
+        env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str),
+        Some("--check-device-key" | "--check-device-key-unattended")
+    ) {
+        std::process::exit(run_device_key_check_command());
     }
     if deployment::SERVICE_MODE.is_some() {
         if broker::entry().is_err() {
@@ -267,6 +286,58 @@ fn main() {
         log::fail("agent", "command_failed");
         error!("Device Proof Agent stopped");
         std::process::exit(1);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_device_key_check_command() -> i32 {
+    let options = match Options::try_parse_from(env::args_os()) {
+        Ok(options) if options.check_device_key || options.check_device_key_unattended => options,
+        Ok(_) => {
+            eprintln!("--check-device-key must be the only command");
+            return 2;
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    if options.check_device_key_unattended && !platform::disable_keychain_prompts() {
+        log::fail("device_key", "interaction_control_failed");
+        return 1;
+    }
+    // This process only runs the bounded probe. Never leave PackageKit waiting
+    // indefinitely for a dismissed or inaccessible authorization dialog.
+    unsafe { libc::alarm(120) };
+    match platform::device_key_self_check() {
+        Ok(_) if options.check_device_key_unattended => 0,
+        Ok(result) => {
+            println!(
+                "{}",
+                json!({
+                    "success": true,
+                    "keyStore": platform::KEY_SOURCE,
+                    "service": platform::DEVICE_KEY_SERVICE,
+                    "account": platform::DEVICE_KEY_ACCOUNT,
+                    "publicKeySpki": URL_SAFE_NO_PAD.encode(result.public_key_spki),
+                    "publicKeySha256": result.public_key_sha256,
+                    "wrappedKeySha256": result.wrapped_key_sha256,
+                    "signature": URL_SAFE_NO_PAD.encode(result.signature),
+                })
+            );
+            0
+        }
+        Err(error) => {
+            log::fail("device_key", error.code());
+            println!(
+                "{}",
+                json!({
+                    "success": false,
+                    "error": error.code(),
+                })
+            );
+            1
+        }
     }
 }
 

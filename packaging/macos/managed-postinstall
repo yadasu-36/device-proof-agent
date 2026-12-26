@@ -9,7 +9,7 @@ registration="$home/bin/org.deviceproof.agent.json"
 plist="/Library/LaunchDaemons/org.deviceproof.agent.plist"
 service=system/org.deviceproof.agent
 directories=("/Library/Google/Chrome/NativeMessagingHosts" "/Library/Microsoft/Edge/NativeMessagingHosts")
-stopped=0
+. "$(dirname "$0")/device-access.sh"
 window=0
 if [[ -f "$(dirname "$0")/window-service" ]]; then
     window=1
@@ -38,9 +38,7 @@ rollback() {
     install_event "$install_stage"
     install_event rollback
     if [[ "$window" == 1 ]]; then rm -f "$home/config.new.json"; fi
-    if [[ "$stopped" == 1 ]]; then
-        /bin/launchctl bootout "$service" 2>/dev/null
-    fi
+    stop_failed_install || exit 1
     for index in "${changed[@]:-}"; do
         [[ -n "$index" ]] || continue
         target="${directories[$index]}/org.deviceproof.agent.json"
@@ -74,19 +72,6 @@ rollback() {
         else
             rm -f "$plist"
         fi
-        if [[ "$stopped" == 1 && -f "$backup/active" ]]; then
-            /bin/launchctl enable "$service"
-            /bin/launchctl bootstrap system "$plist" || exit 1
-            if [[ ! -f "$config" ]]; then
-                echo "Previous service is awaiting configuration." >&2
-            elif [[ -f "$backup/registration.json" ]] || /usr/bin/plutil -extract window json -o - "$config" >/dev/null 2>&1; then
-                sleep 2
-                "$program" --check-running || echo "Previous service needs inspection." >&2
-            else
-                origin=$(/usr/bin/plutil -extract allowedOrigins.0 raw -o - "$config")
-                /usr/bin/curl --noproxy '*' --retry 4 --retry-connrefused --max-time 4 -fsS -H "Origin: $origin" https://127.0.0.1:47321/v1/health >/dev/null || echo "Previous service needs inspection." >&2
-            fi
-        fi
     else
         rm -f "$program" "$plist" "$home/config.defaults.json" "$home/config.empty.json" "$home/LICENSE" "$home/Uninstall Device Proof Agent.command"
         if [[ "$window" == 1 && -f "$backup/config.json" ]]; then
@@ -112,13 +97,8 @@ install_event begin
 install_stage=configure
 if [[ "$window" == 1 ]]; then
     "$program" --prepare-window-config
-    if [[ -f "$backup/config.defaults.json" ]]; then
-        "$program" --config "$home/config.new.json" --check-config --check-upgrade "$backup/config.defaults.json"
-    fi
 else
-    args=(--config "$home/config.defaults.json" --check-config)
-    [[ ! -f "$config" ]] || args+=(--check-upgrade "$config")
-    "$program" "${args[@]}"
+    "$program" --config "$home/config.defaults.json" --check-config
     chown root:wheel "$home/config.defaults.json"
     chmod 644 "$home/config.defaults.json"
     /usr/bin/install -o root -g wheel -m 644 "$home/config.defaults.json" "$config"
@@ -143,11 +123,8 @@ for index in 0 1; do
         cp -p "$target" "$backup/host-$index.json"
     fi
 done
-install_stage=stop
-if /bin/launchctl print "$service" >/dev/null 2>&1; then
-    /bin/launchctl bootout "$service"
-fi
-stopped=1
+install_stage=device_access
+authorize_device_access "$program" || rollback
 install_stage=configure
 if [[ "$window" == 1 ]]; then
     /bin/mv -f "$home/config.new.json" "$config"
@@ -178,6 +155,7 @@ if [[ "$window" == 1 ]]; then
     [[ ! -x "$home/Browser/external.sh" ]] || "$home/Browser/external.sh" uninstall
     rm -f "$registration" "$home/Browser/extension.crx" "$home/Browser/extension.zip" "$home/Browser/updates.xml"
     rmdir "$home/Browser" 2>/dev/null || true
+    rm -f "$access_marker"
     # Once committed, a cleanup failure must not attempt a partial rollback.
     trap - ERR
     if ! clear_window_backup; then
@@ -199,4 +177,5 @@ if [[ -f "$home/Browser/extension.crx" ]]; then
 elif [[ -x "$home/Browser/external.sh" ]]; then
     "$home/Browser/external.sh" install
 fi
+rm -f "$access_marker"
 install_event complete

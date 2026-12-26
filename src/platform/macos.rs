@@ -1,13 +1,57 @@
 use std::ffi::{CString, c_char};
+use std::fmt;
 use std::ptr;
 
 use device_proof_agent::diagnostics as log;
 use device_proof_agent::{HardwareSnapshot, KeyIdentity, KeyProtection, KeyStoreError};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub const KEY_SOURCE: &str = "macos_secure_enclave";
 pub const HARDWARE_SOURCE: &str = "IOPlatformExpertDevice";
 pub const MAC_SOURCE: &str = "IOKit.IOMACAddress";
+pub const DEVICE_KEY_SERVICE: &str = "org.deviceproof.agent.signing";
+pub const DEVICE_KEY_ACCOUNT: &str = "enclave-v1";
+pub const DEVICE_KEY_SELF_CHECK_MESSAGE: &[u8] = b"DPA-DEVICE-KEY-CHECK-V1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKeySelfCheckError {
+    Missing,
+    AccessDenied,
+    AuthorizationIncomplete,
+    Corrupt,
+    SystemUnavailable,
+    SignatureFailed,
+}
+
+impl DeviceKeySelfCheckError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::AccessDenied => "access_denied",
+            Self::AuthorizationIncomplete => "authorization_incomplete",
+            Self::Corrupt => "corrupt",
+            Self::SystemUnavailable => "system_unavailable",
+            Self::SignatureFailed => "signature_failed",
+        }
+    }
+}
+
+impl fmt::Display for DeviceKeySelfCheckError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+impl std::error::Error for DeviceKeySelfCheckError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceKeySelfCheck {
+    pub public_key_spki: Vec<u8>,
+    pub public_key_sha256: String,
+    pub wrapped_key_sha256: String,
+    pub signature: Vec<u8>,
+}
 
 unsafe extern "C" {
     fn dpa_create_key(output: *mut u8, capacity: usize) -> usize;
@@ -19,6 +63,14 @@ unsafe extern "C" {
         output: *mut u8,
         capacity: usize,
     ) -> usize;
+    fn dpa_use_key_diagnostic(
+        wrapped: *const u8,
+        count: usize,
+        message: *const u8,
+        message_length: usize,
+        output: *mut u8,
+        capacity: usize,
+    ) -> isize;
     fn dpa_snapshot(output: *mut u8, capacity: usize) -> usize;
     fn dpa_confirm(text: *const c_char, seconds: u32) -> i32;
 }
@@ -34,38 +86,164 @@ fn new_key() -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
     Ok(wrapped)
 }
 
-fn keychain_error(code: &'static str) -> KeyStoreError {
+fn key_store_error(code: &'static str) -> KeyStoreError {
     log::fail("keychain", code);
     KeyStoreError::Unavailable
 }
 
-fn load_key(create: bool) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+fn signing_service() -> &'static str {
     // The standalone development window has its own signing identity and must
     // not prompt for access to a key owned by a different development binary.
-    let service = if crate::deployment::SERVICE_MODE.is_none()
+    if crate::deployment::SERVICE_MODE.is_none()
         && std::env::args_os().nth(1).as_deref()
             == Some(std::ffi::OsStr::new("--development-window"))
     {
         "org.deviceproof.agent.dev.window.signing"
     } else {
-        "org.deviceproof.agent.signing"
-    };
-    let entry = crate::transport::credential_for(service, "enclave-v1")
-        .map_err(|_| keychain_error("open_failed"))?;
+        DEVICE_KEY_SERVICE
+    }
+}
+
+fn load_key(create: bool) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+    let entry = crate::transport::credential_for(signing_service(), "enclave-v1")
+        .map_err(|_| key_store_error("open_failed"))?;
     match entry.get_secret() {
         Ok(wrapped) => Ok(Zeroizing::new(wrapped)),
         Err(keyring::Error::NoEntry) if create => {
             entry
                 .set_secret(&new_key()?)
-                .map_err(|_| keychain_error("write_failed"))?;
+                .map_err(|_| key_store_error("write_failed"))?;
             entry
                 .get_secret()
                 .map(Zeroizing::new)
-                .map_err(|_| keychain_error("reread_failed"))
+                .map_err(|_| key_store_error("reread_failed"))
         }
-        Err(keyring::Error::NoEntry) => Err(keychain_error("missing")),
-        Err(_) => Err(keychain_error("read_failed")),
+        Err(keyring::Error::NoEntry) => Err(key_store_error("missing")),
+        Err(_) => Err(key_store_error("read_failed")),
     }
+}
+
+fn classify_keychain_error(error: keyring::Error) -> DeviceKeySelfCheckError {
+    match error {
+        keyring::Error::NoEntry => DeviceKeySelfCheckError::Missing,
+        keyring::Error::NoStorageAccess(_) => DeviceKeySelfCheckError::SystemUnavailable,
+        keyring::Error::BadEncoding(_)
+        | keyring::Error::TooLong(_, _)
+        | keyring::Error::Invalid(_, _)
+        | keyring::Error::Ambiguous(_) => DeviceKeySelfCheckError::Corrupt,
+        keyring::Error::PlatformFailure(error) => {
+            let message = error.to_string().to_ascii_lowercase();
+            if message.contains("interaction is not allowed")
+                || message.contains("user interaction")
+                || message.contains("authorization")
+            {
+                DeviceKeySelfCheckError::AuthorizationIncomplete
+            } else if message.contains("denied")
+                || message.contains("authentication")
+                || message.contains("permission")
+            {
+                DeviceKeySelfCheckError::AccessDenied
+            } else {
+                DeviceKeySelfCheckError::SystemUnavailable
+            }
+        }
+        _ => DeviceKeySelfCheckError::SystemUnavailable,
+    }
+}
+
+pub fn disable_keychain_prompts() -> bool {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
+    }
+    // Process-local setting for the separate background access probe only.
+    unsafe { SecKeychainSetUserInteractionAllowed(0) == 0 }
+}
+
+fn load_existing_key_for_check() -> Result<Zeroizing<Vec<u8>>, DeviceKeySelfCheckError> {
+    let entry = keyring::Entry::new_with_target("System", DEVICE_KEY_SERVICE, DEVICE_KEY_ACCOUNT)
+        .map_err(|_| DeviceKeySelfCheckError::SystemUnavailable)?;
+    entry
+        .get_secret()
+        .map(Zeroizing::new)
+        .map_err(classify_keychain_error)
+}
+
+fn use_key_for_check(
+    wrapped: &[u8],
+    message: Option<&[u8]>,
+) -> Result<Vec<u8>, DeviceKeySelfCheckError> {
+    let mut output = [0; 80];
+    let (data, length) = message.map_or((ptr::null(), 0), |bytes| (bytes.as_ptr(), bytes.len()));
+    let result = unsafe {
+        dpa_use_key_diagnostic(
+            wrapped.as_ptr(),
+            wrapped.len(),
+            data,
+            length,
+            output.as_mut_ptr(),
+            output.len(),
+        )
+    };
+    if result < 0 {
+        return Err(match result {
+            -2 | -25293 => DeviceKeySelfCheckError::AccessDenied,
+            -128 | -25308 => DeviceKeySelfCheckError::AuthorizationIncomplete,
+            -3 | -4 if message.is_some() => DeviceKeySelfCheckError::SignatureFailed,
+            -3 | -4 => DeviceKeySelfCheckError::Corrupt,
+            _ => DeviceKeySelfCheckError::SystemUnavailable,
+        });
+    }
+    let size = usize::try_from(result).map_err(|_| DeviceKeySelfCheckError::SystemUnavailable)?;
+    output
+        .get(..size)
+        .filter(|bytes| !bytes.is_empty())
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| {
+            log::fail(
+                "secure_enclave",
+                if message.is_some() {
+                    "self_check_sign_failed"
+                } else {
+                    "self_check_open_failed"
+                },
+            );
+            if message.is_some() {
+                DeviceKeySelfCheckError::SignatureFailed
+            } else {
+                DeviceKeySelfCheckError::Corrupt
+            }
+        })
+}
+
+pub fn device_key_self_check() -> Result<DeviceKeySelfCheck, DeviceKeySelfCheckError> {
+    let wrapped = load_existing_key_for_check()?;
+    let point = use_key_for_check(&wrapped, None)?;
+    let identity = super::identity_from_point(&point, KeyProtection::MacosSecureEnclave)
+        .map_err(|_| DeviceKeySelfCheckError::Corrupt)?;
+    let signature = use_key_for_check(&wrapped, Some(DEVICE_KEY_SELF_CHECK_MESSAGE))?;
+    crate::installation::verify_device_key_signature(
+        &identity.public_key_spki,
+        DEVICE_KEY_SELF_CHECK_MESSAGE,
+        &signature,
+    )
+    .map_err(|_| DeviceKeySelfCheckError::SignatureFailed)?;
+    if crate::installation::verify_device_key_signature(
+        &identity.public_key_spki,
+        b"DPA-DEVICE-KEY-CHECK-V1-modified",
+        &signature,
+    )
+    .is_ok()
+    {
+        log::fail("secure_enclave", "self_check_accepts_modified_message");
+        return Err(DeviceKeySelfCheckError::SignatureFailed);
+    }
+    Ok(DeviceKeySelfCheck {
+        public_key_sha256: format!("{:x}", Sha256::digest(&identity.public_key_spki)),
+        wrapped_key_sha256: format!("{:x}", Sha256::digest(&wrapped)),
+        public_key_spki: identity.public_key_spki,
+        signature,
+    })
 }
 
 fn use_key(wrapped: &[u8], message: Option<&[u8]>) -> Result<Vec<u8>, KeyStoreError> {

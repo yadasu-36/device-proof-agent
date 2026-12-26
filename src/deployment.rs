@@ -170,12 +170,10 @@ pub fn prepare_window_config() -> Result<(), ()> {
         return Err(());
     }
     let path = config_path()?;
-    let previous = installed_at(&path)?;
     #[cfg(target_os = "macos")]
-    let previous = match previous {
-        None => installed_at(&path.with_file_name("config.defaults.json"))?,
-        present => present,
-    };
+    let previous: Option<String> = None;
+    #[cfg(not(target_os = "macos"))]
+    let previous = installed_at(&path)?;
     stage_window_config(&path, previous.as_deref())
 }
 

@@ -16,6 +16,11 @@ mod native;
 mod native;
 #[cfg(any(windows, test))]
 mod smbios;
+#[cfg(target_os = "macos")]
+pub use native::{
+    DEVICE_KEY_ACCOUNT, DEVICE_KEY_SERVICE, KEY_SOURCE, device_key_self_check,
+    disable_keychain_prompts,
+};
 pub use native::{HARDWARE_SOURCE, MAC_SOURCE};
 
 pub fn key_source() -> &'static str {

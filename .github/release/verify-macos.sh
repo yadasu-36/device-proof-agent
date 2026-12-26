@@ -27,6 +27,16 @@ pkgutil --expand-full "$pkg" "$RUNNER_TEMP/expanded"
 base="$RUNNER_TEMP/expanded"
 cmp packaging/macos/managed-postinstall "$base/Scripts/postinstall"
 cmp packaging/macos/preinstall "$base/Scripts/preinstall"
+cmp packaging/macos/device-access.sh "$base/Scripts/device-access.sh"
+access_helper="$base/Scripts/device-key-access"
+test -x "$access_helper"
+codesign --verify --strict --all-architectures "$access_helper"
+case "$(lipo -archs "$access_helper")" in
+    "x86_64 arm64"|"arm64 x86_64") ;;
+    *) echo "::error::Missing universal architecture in device access helper"; exit 1 ;;
+esac
+codesign -d --extract-certificates="$RUNNER_TEMP/key-access-cert" "$access_helper"
+cmp "$RUNNER_TEMP/key-access-cert0" verified/DeviceProofAgent-macOS-Publisher.cer
 test -f "$base/Scripts/window-service"
 agent="$base/Payload/Library/Application Support/Device Proof Agent/bin/device-proof-agent"
 codesign --verify --strict --all-architectures "$agent"

@@ -5,6 +5,20 @@ import IOKit
 
 private typealias DeviceKey = SecureEnclave.P256.Signing.PrivateKey
 
+private func cryptoErrorCode(_ error: Error) -> Int {
+    if let error = error as? CryptoKitError {
+        switch error {
+        case .authenticationFailure:
+            return -2
+        case let .underlyingCoreCryptoError(error):
+            return Int(error)
+        default:
+            return -3
+        }
+    }
+    return -4
+}
+
 private func writeData(_ data: Data, _ output: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
     guard data.count <= capacity else { return 0 }
     data.copyBytes(to: output, count: data.count)
@@ -26,6 +40,22 @@ public func useKey(_ wrapped: UnsafePointer<UInt8>, _ count: Int,
     let input = Data(bytes: message, count: messageLength)
     guard let signature = try? key.signature(for: input) else { return 0 }
     return writeData(signature.derRepresentation, output, capacity)
+}
+
+@_cdecl("dpa_use_key_diagnostic")
+public func useKeyDiagnostic(_ wrapped: UnsafePointer<UInt8>, _ count: Int,
+                             _ message: UnsafePointer<UInt8>?, _ messageLength: Int,
+                             _ output: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
+    do {
+        let key = try DeviceKey(dataRepresentation: Data(bytes: wrapped, count: count))
+        if let message {
+            let input = Data(bytes: message, count: messageLength)
+            return writeData(try key.signature(for: input).derRepresentation, output, capacity)
+        }
+        return writeData(key.publicKey.x963Representation, output, capacity)
+    } catch {
+        return cryptoErrorCode(error)
+    }
 }
 
 private func property(_ service: io_object_t, _ name: String) -> AnyObject? {
