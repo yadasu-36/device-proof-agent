@@ -81,7 +81,20 @@ async fn process(
         log::fail("ipc", "operation_denied");
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    // This status belongs to the current daemon. Do not expose it on the
+    // browser bridge or add a signing operation to the local protocol.
+    #[cfg(target_os = "macos")]
+    let install_status = server.host.window.is_some() && request.operation == "health";
     let data = tokio::task::spawn_blocking(move || server.reply(request)).await?;
+    #[cfg(target_os = "macos")]
+    let data = if install_status && data["data"]["status"] == "running" {
+        let mut reply = data;
+        reply["data"]["servicePid"] = json!(std::process::id());
+        reply["data"]["installKeyVerified"] = json!(crate::platform::install_key_verified());
+        reply
+    } else {
+        data
+    };
     let output = serde_json::to_vec(&data)?;
     stream.write_u32_le(output.len() as u32).await?;
     stream.write_all(&output).await?;
@@ -143,6 +156,8 @@ async fn serve(profile: &str) -> Result<(), ()> {
     let host = deployment::host(profile).inspect_err(|_| log::fail("config", "invalid_profile"))?;
     let server = configured_server(profile, host);
     log::ok("config", "loaded");
+    #[cfg(target_os = "macos")]
+    crate::platform::prepare_service().map_err(|_| log::fail("service", "device_key_failed"))?;
     let mut listener =
         local::Listener::open().map_err(|error| log::io_error("ipc.bind", &error))?;
     let http = if server.host.window.is_some() {
@@ -231,6 +246,8 @@ fn check(profile: &str, host: &Host<PlatformStore>) -> Result<(), ()> {
         None if host.window.is_some() => "http://localhost",
         None => return Err(()),
     };
+    #[cfg(target_os = "macos")]
+    let mut installation = None;
     for operation in ["health", "capabilities"] {
         let frame = serde_json::to_vec(&json!({
             "id":1, "origin":origin, "operation":operation,
@@ -243,6 +260,15 @@ fn check(profile: &str, host: &Host<PlatformStore>) -> Result<(), ()> {
             if data["status"] != "running" || data["version"] != env!("CARGO_PKG_VERSION") {
                 log::fail("self_check", "status_or_version_mismatch");
                 return Err(());
+            }
+            #[cfg(target_os = "macos")]
+            if host.window.is_some() {
+                let pid = data["servicePid"]
+                    .as_u64()
+                    .filter(|pid| *pid > 0)
+                    .ok_or(())?;
+                let verified = data["installKeyVerified"].as_bool().ok_or(())?;
+                installation = Some((pid, verified));
             }
         } else if data["protocolVersion"] != 2
             || data["firstBindRequiresConfirmation"] != false
@@ -259,6 +285,14 @@ fn check(profile: &str, host: &Host<PlatformStore>) -> Result<(), ()> {
             );
             return Err(());
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((pid, verified)) = installation {
+        let result = if verified { "verified" } else { "not_checked" };
+        println!(
+            "version={} service_pid={pid} installation_key={result}",
+            env!("CARGO_PKG_VERSION")
+        );
     }
     Ok(())
 }
@@ -574,6 +608,33 @@ mod tests {
                 assert_eq!(repeated.status(), StatusCode::FORBIDDEN);
             }
         }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn window_health_distinguishes_running_from_existing_key_verification() {
+        let server = server(true);
+        let frame = serde_json::to_vec(&json!({
+            "id":1, "origin":"https://ncc.example.test", "operation":"health",
+            "deviceContext":URL_SAFE_NO_PAD.encode([0u8;32])
+        }))
+        .unwrap();
+        let browser = server.reply(serde_json::from_slice(&frame).unwrap());
+        assert_eq!(browser["data"]["status"], "running");
+        assert!(browser["data"].get("servicePid").is_none());
+        assert!(browser["data"].get("installKeyVerified").is_none());
+
+        let (mut client, peer) = tokio::io::duplex(1024);
+        let task = tokio::spawn(process(peer, server.clone()));
+        client.write_all(&server.profile_hash).await.unwrap();
+        client.write_u32_le(frame.len() as u32).await.unwrap();
+        client.write_all(&frame).await.unwrap();
+        let reply: Value =
+            serde_json::from_slice(&read_frame(&mut client, MAX_RESPONSE).await.unwrap()).unwrap();
+        assert_eq!(reply["data"]["servicePid"], std::process::id());
+        assert_eq!(reply["data"]["installKeyVerified"], false);
+        client.write_u8(1).await.unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

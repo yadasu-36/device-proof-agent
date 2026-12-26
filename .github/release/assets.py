@@ -11,6 +11,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
+TEAM_ID = "R9H33JX4W4"
 PUBLISHER = ROOT / "packaging/publisher.pem"
 DOMAIN = b"DeviceProofAgent/download/v1\0"
 SUFFIXES = {"macos": "macos-latest.pkg", "windows": "windows-latest.exe"}
@@ -36,6 +37,18 @@ def check_package(folder, name):
     return digest
 
 
+def check_apple_certificate(data, role):
+    marker = {"Application": "1.2.840.113635.100.6.1.13", "Installer": "1.2.840.113635.100.6.1.14"}[role]
+    details = subprocess.check_output(
+        ["openssl", "x509", "-inform", "DER", "-noout", "-nameopt", "RFC2253", "-subject", "-text"],
+        input=data,
+    ).decode("utf-8", errors="replace")
+    subject = next(line for line in details.splitlines() if line.startswith("subject="))
+    if (f"CN=Developer ID {role}: " not in subject or not re.search(rf"\bOU={TEAM_ID}(?:,|$)", subject)
+            or marker + ":" not in details):
+        raise ValueError(f"Expected company's Developer ID {role} certificate")
+
+
 def verify(folder, version):
     expected = names(version)
     if folder.is_symlink() or {file.name for file in folder.iterdir()} != expected:
@@ -46,11 +59,10 @@ def verify(folder, version):
             raise ValueError(f"Invalid release file {name}")
 
     der = subprocess.check_output(["openssl", "x509", "-in", PUBLISHER, "-outform", "DER"])
-    for name in CERTIFICATES[1:]:
-        if (folder / name).read_bytes() != der:
-            raise ValueError(f"Unexpected installer certificate {name}")
-    subprocess.run(["openssl", "x509", "-inform", "DER", "-in", folder / CERTIFICATES[0],
-                    "-noout", "-subject"], check=True)
+    if (folder / CERTIFICATES[2]).read_bytes() != der:
+        raise ValueError("Windows installer certificate differs from the pinned publisher")
+    check_apple_certificate((folder / CERTIFICATES[0]).read_bytes(), "Application")
+    check_apple_certificate((folder / CERTIFICATES[1]).read_bytes(), "Installer")
     with tempfile.TemporaryDirectory() as tmp:
         public = Path(tmp, "public.pem")
         public.write_bytes(subprocess.check_output(["openssl", "x509", "-in", PUBLISHER, "-pubkey", "-noout"]))

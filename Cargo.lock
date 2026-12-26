@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "device-proof-agent"
-version = "0.1.15"
+version = "0.1.17"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -461,6 +461,7 @@ dependencies = [
  "reqwest",
  "rsa",
  "rustls",
+ "security-framework 3.7.0",
  "semver",
  "serde",
  "serde_json",
